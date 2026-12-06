@@ -77,7 +77,8 @@ void *readdir_fake(void *dirp) {
   memset(&fd->ent, 0, sizeof(fd->ent));
   fd->ent.d_ino = 1;
   fd->ent.d_reclen = sizeof(fd->ent);
-  strncpy(fd->ent.d_name, e->d_name, sizeof(fd->ent.d_name) - 1);
+  // ent was zeroed above, so a copy of at most size-1 bytes stays terminated
+  memcpy(fd->ent.d_name, e->d_name, strnlen(e->d_name, sizeof(fd->ent.d_name) - 1));
   // newlib on Switch has no d_type; stat to tell dirs from files (Godot's
   // DirAccessUnix falls back to stat when DT_UNKNOWN, but be explicit).
   char full[768];
@@ -184,9 +185,9 @@ int mkstemp_fake(char *tmpl) {
   if (!tmpl) { errno = EINVAL; return -1; }
   size_t l = strlen(tmpl);
   if (l < 6) { errno = EINVAL; return -1; }
-  static int counter = 0;
+  static unsigned counter = 0; // unsigned: wraps cleanly, % keeps it at 6 digits
   for (int tries = 0; tries < 100; tries++) {
-    snprintf(tmpl + l - 6, 7, "%06d", (counter++) % 1000000);
+    snprintf(tmpl + l - 6, 7, "%06u", (counter++) % 1000000u);
     int fd = open(tmpl, O_RDWR | O_CREAT | O_EXCL, 0600);
     if (fd >= 0) return fd;
   }
@@ -377,12 +378,15 @@ static void normalize_abs_path(char *p) {
 int chdir_fake(const char *path) {
   if (!path || !path[0]) { errno = ENOENT; return -1; }
   char abs[1024];
+  int n;
   mutexLock(&s_gd_cwd_lock);
   if (path[0] == '/')
-    snprintf(abs, sizeof(abs), "%s", path);
+    n = snprintf(abs, sizeof(abs), "%s", path);
   else
-    snprintf(abs, sizeof(abs), "%s/%s", s_gd_cwd, path);
+    n = snprintf(abs, sizeof(abs), "%s/%s", s_gd_cwd, path);
   mutexUnlock(&s_gd_cwd_lock);
+  // never chdir into a truncated path
+  if (n < 0 || (size_t)n >= sizeof(abs)) { errno = ENAMETOOLONG; return -1; }
   normalize_abs_path(abs);
   char sb[1100];
   const char *real = sandbox_path(abs, sb, sizeof(sb));

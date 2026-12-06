@@ -79,6 +79,35 @@ index 25d0cb30..56a47838 100644
  	await get_tree().create_timer(0.15, true).timeout
  	if fade_transition:
  		close_freeze()
+diff --git a/Scripts/Parts/ModsTransfer.gd b/Scripts/Parts/ModsTransfer.gd
+index 39f45fe..d2e5c5c 100644
+--- a/Scripts/Parts/ModsTransfer.gd
++++ b/Scripts/Parts/ModsTransfer.gd
+@@ -6,6 +6,12 @@ static func find_mods_in_old_path() -> Array:
+ 	
+ 	var exe_path := OS.get_executable_path()
+ 	var exe_dir  := exe_path.get_base_dir()
++	# Switch/Android: the executable path is just "apk", so the "old" folder
++	# would be "mods" relative to the cwd, which the Switch wrapper maps onto
++	# user://mods itself: every mod would be moved onto itself (crash, or a
++	# wiped zip). There is no old install to migrate from there.
++	if OS.has_feature("android") or exe_dir.is_empty():
++		return arr
+ 	var old_path := exe_dir.path_join("mods")
+ 	
+ 	for mod in DirAccess.get_files_at(old_path):
+@@ -44,6 +50,11 @@ static func move_file(path := "", move_to := "") -> void:
+ 		return
+ 	
+ 	var pasted := FileAccess.open(move_to, FileAccess.WRITE)
++	# release builds don't null-check typed calls: never call into a null FileAccess
++	if pasted == null:
++		Global.log_error("GML Mod: \"%s\" has not been moved due to an error! CODE: %s" % [path.get_file(), error_string(FileAccess.get_open_error())])
++		source.close()
++		return
+ 	var success := pasted.store_buffer(source.get_buffer(source.get_length()))
+ 	
+ 	if not success:
 diff --git a/Scripts/Parts/ResourcePackLoader.gd b/Scripts/Parts/ResourcePackLoader.gd
 index 10ea6d16..496d7fe8 100644
 --- a/Scripts/Parts/ResourcePackLoader.gd

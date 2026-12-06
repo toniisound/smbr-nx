@@ -171,7 +171,9 @@ found:
 // read_config() resets config, so (re)apply the resolved roots after it
 static void apply_data_root(void) {
   snprintf(config.data_root, sizeof(config.data_root), "%s", s_root);
-  snprintf(config.save_root, sizeof(config.save_root), "%s/save", s_root);
+  const int n = snprintf(config.save_root, sizeof(config.save_root), "%s/save", s_root);
+  if (n < 0 || (size_t)n >= sizeof(config.save_root))
+    fatal_error("The app folder path is too long:\n%s\n\nMove the app to /switch/smbr_nx/.", s_root);
 }
 
 static void set_screen_size(int w, int h) {
