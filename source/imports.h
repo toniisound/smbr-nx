@@ -14,5 +14,7 @@ uintptr_t smbr_find_import(const char *name);
 // engine threads created through the pthread shim (for the hang watchdog)
 #include <switch.h>
 int smbr_engine_threads(Thread **out_thr, void **out_entry, int max);
+// put engine threads started from now on onto the cores the game thread isn't on
+void smbr_set_engine_cores(int game_core);
 
 #endif

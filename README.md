@@ -42,6 +42,32 @@ forwarder, so the port runs with full RAM. It will not work in applet/album mode
 
 Saves and `config.txt` live in `/switch/smbr_nx/save/`.
 
+### Mods, resource packs and custom characters
+
+The port runs the upstream game unchanged, so these work as they do on PC.
+The folders below are created on first launch. The game can't open a file
+manager on the Switch, so copy the files onto the SD card yourself, with the
+game closed:
+
+```
+/switch/smbr_nx/save/resource_packs/<PackName>/        <- resource packs (one folder each)
+/switch/smbr_nx/save/custom_characters/<Name>/         <- custom characters (CharacterInfo.json + sprites)
+/switch/smbr_nx/save/mods/<mod>.zip                    <- Godot Mod Loader mods (zip files)
+```
+
+Then turn packs on in the game's resource pack menu, and pick custom characters
+on the character select screen. Mods load at startup; if one doesn't show up,
+look in `/switch/smbr_nx/save/logs/modloader.log`.
+
+Limitations:
+
+* animated pack icons (`icon.gif`) are not shown, because the GIF loader isn't
+  part of the Switch build. Packs with an `icon.png` show their icon;
+* mods that ship native code (GDExtensions, `.dll`/`.so` files) can't load.
+  Mods made only of scripts, scenes and assets can;
+* don't delete `resource_packs/BaseAssets`: it holds the graphics extracted from
+  your ROM, and the game rebuilds it on the next launch if it's missing.
+
 ### How to build
 
 Every push to GitHub builds everything through GitHub Actions
@@ -66,11 +92,27 @@ template out of the export templates, clones upstream, applies
 smoke test. Output goes to `payload/smbr_nx/`; `payload_version.txt` records
 the upstream commit and Godot version used.
 
-The Switch patch is deliberately tiny:
+The Switch patch is kept small:
 
 * the two optional GDExtensions (Discord RPC and the GIF loader) are left out
   of the Switch build, and the scripts that use them check that their
   singletons exist first;
+* the startup step that moves mods from an old `mods` folder next to the
+  executable is skipped: Godot on Android reports the executable as just
+  `apk`, so that "old" folder resolves to `save/mods` itself, and moving each mod onto itself crashed the
+  game whenever a mod was installed;
+* scripts ship as pre-compiled tokens for fast loading, so the script first
+  adds the mod loader's hooks to them (`tools/prehook_scripts.gd`), a job its
+  export plugin can't do for tokens; without that, hook-based mods load but do
+  nothing;
+* scene changes do less work on the main thread. The resource-pack cache
+  (`ResourceSetterNew`) is kept per game state (theme, time, world, level,
+  character and so on) instead of being emptied at every scene change, and
+  which pack provides a file, parsed JSON and decoded images are cached for
+  the session. Changing resource packs or their options still clears
+  everything. The next scene loads on a worker thread while the
+  "WORLD 1-1" card shows or the screen fades, and the title screen loads the
+  level "start" will open while it idles;
 * an Android export preset (for the `.pck` only) and ETC2/ASTC texture import
   are added by the script, not by the patch, so upstream changes to
   `project.godot` / `export_presets.cfg` never conflict.
@@ -88,6 +130,16 @@ You need devkitA64 (devkitPro) with these packages:
 
 ```sh
 make
+```
+
+Or let `tools/build_nro.sh` do it the way CI does: with a local devkitPro it
+installs any missing libraries and runs `make`; without one it builds inside
+the same `devkitpro/devkita64` Docker image as CI (Docker Desktop works on
+Windows, from Git Bash). Pass `--clean` when switching between the two.
+
+```sh
+tools/build_nro.sh            # devkitPro if $DEVKITPRO is set, else Docker
+tools/build_nro.sh --docker   # force the Docker build
 ```
 
 ### Credits

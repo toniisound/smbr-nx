@@ -1,5 +1,214 @@
+diff --git a/Scripts/Classes/Components/ResourceSetterNew.gd b/Scripts/Classes/Components/ResourceSetterNew.gd
+index 26413fe..dde44a2 100644
+--- a/Scripts/Classes/Components/ResourceSetterNew.gd
++++ b/Scripts/Classes/Components/ResourceSetterNew.gd
+@@ -31,7 +31,20 @@ static var property_cache := {}
+ static var active_flags := []
+ static var sequences := {}
+ 
+-static var state := [0, 0, 0]
++static var state := ""
++
++## Switch port: the caches above are kept per game state (theme, time, room,
++## campaign, world, level, quest, game mode, character, race boo) instead of
++## being dropped at every scene change, so returning to a state (a retry, the
++## transition card, the title screen) reuses its resources. The state-free
++## caches below hold what doesn't depend on the state: which pack provides a
++## file, parsed JSON, and decoded images, fonts and audio. clear_cache() drops
++## everything (resource packs or their options changed).
++const MAX_STATE_BANKS := 48
++static var _banks := {}
++static var _pack_path_cache := {}
++static var _json_cache := {}
++static var _file_cache := {}
+ 
+ static var pack_configs := {}
+ 
+@@ -68,10 +81,9 @@ func update_resource() -> void:
+ 	randomize()
+ 	if is_inside_tree() == false or is_queued_for_deletion() or json_path == "" or node_to_affect == null:
+ 		return
+-	if state != [Global.level_theme, Global.theme_time, Global.current_room_type]:
+-		cache.clear()
+-		active_flags.clear()
+-		property_cache.clear()
++	var key := _state_key()
++	if state != key:
++		_use_bank(key)
+ 	if node_to_affect != null:
+ 		var json: JSON = load(json_path)
+ 		# DawnLR: Load backup if the json path doesn't return a file.
+@@ -82,9 +94,28 @@ func update_resource() -> void:
+ 			node_to_affect.set(property_name, resource)
+ 			if node_to_affect is AnimatedSprite2D:
+ 				node_to_affect.play()
+-	state = [Global.level_theme, Global.theme_time, Global.current_room_type]
+ 	updated.emit()
+ 
++static func _state_key() -> String:
++	return "%s|%s|%s|%s|%s|%s|%s|%s|%s|%s" % [Global.level_theme, Global.theme_time, Global.current_room_type, Global.current_campaign, Global.world_num, Global.level_num, Global.second_quest, Global.current_game_mode, Global.player_characters[0], BooRaceHandler.boo_colour]
++
++static func _use_bank(key: String) -> void:
++	if not _banks.has(key):
++		if _banks.size() >= MAX_STATE_BANKS:
++			_banks.clear()
++		_banks[key] = {"cache": {}, "material": {}, "property": {}, "flags": []}
++	var bank: Dictionary = _banks[key]
++	cache = bank.cache
++	material_cache = bank.material
++	property_cache = bank.property
++	active_flags = bank.flags
++	state = key
++
++static func _parse_json_cached(path: String) -> Dictionary:
++	if not _json_cache.has(path):
++		_json_cache[path] = JSONParser.parse_to_dict(path)
++	return _json_cache[path].duplicate(true) # callers modify what they get
++
+ ## Array that lists Resource Packs that should be skipped for that Resource.
+ var ignore_resource_from := []
+ func get_resource(json_file: JSON) -> Resource:
+@@ -94,7 +125,7 @@ func get_resource(json_file: JSON) -> Resource:
+ 		# DawnLR: Is this even possible? Like, I know I managed to do it once, but it's really hard to pull off.
+ 		log_error("JSON file not found. Missing for Node: %s" % str(scene_name) + " Check the log.")
+ 		return
+-	if cache.has(json_file.resource_path) and use_cache and force_properties.is_empty():
++	if cache.has(json_file.resource_path) and use_cache and force_properties.is_empty() and mode != ResourceMode.THEME:
+ 		var cached_resource = cache[json_file.resource_path]
+ 		if cached_resource == null:
+ 			return null
+@@ -124,7 +155,7 @@ func get_resource(json_file: JSON) -> Resource:
+ 			current_resource_pack = i
+ 		resource_path = new_path
+ 	
+-	source_json = JSONParser.parse_to_dict(resource_path)
++	source_json = _parse_json_cached(resource_path)
+ 	if (FileAccess.file_exists(resource_path) && source_json.is_empty() && current_resource_pack != "BaseAssets"):
+ 		# DawnLR: Given file cannot be worked with, skipping resource pack!
+ 		ignore_resource_from.append(current_resource_pack)
+@@ -173,11 +204,11 @@ func get_resource(json_file: JSON) -> Resource:
+ 			rect_error_message.call()
+ 	if json.has("properties"):
+ 		apply_properties(json.get("properties"))
+-		if use_cache:
++		if use_cache and force_properties.is_empty():
+ 			property_cache[json_file.resource_path] = json.properties.duplicate()
+ 	elif source_json.has("properties"):
+ 		apply_properties(source_json.get("properties"))
+-		if use_cache:
++		if use_cache and force_properties.is_empty():
+ 			property_cache[json_file.resource_path] = source_json.properties.duplicate()
+ 	match mode:
+ 		ResourceMode.SPRITE_FRAMES:
+@@ -229,14 +260,21 @@ func get_resource(json_file: JSON) -> Resource:
+ 		ResourceMode.AUDIO:
+ 			var loop_point = json.get("loop", -1.0)
+ 			print(source_resource_path)
+-			resource = AudioManager.import_stream(source_resource_path, loop_point)
++			var audio_key: String = "audio|%s|%s" % [source_resource_path, loop_point]
++			if not _file_cache.has(audio_key):
++				_file_cache[audio_key] = AudioManager.import_stream(source_resource_path, loop_point)
++			resource = _file_cache[audio_key]
+ 			print(resource)
+ 		ResourceMode.RAW:
+ 			pass
+ 		ResourceMode.FONT:
+ 			if source_resource_path.contains(Global.get_config_path()):
+-				resource = FontFile.new()
+-				resource.load_bitmap_font(source_resource_path)
++				var font_key: String = "font|" + source_resource_path
++				if not _file_cache.has(font_key):
++					var font := FontFile.new()
++					font.load_bitmap_font(source_resource_path)
++					_file_cache[font_key] = font
++				resource = _file_cache[font_key]
+ 			else:
+ 				resource = load(source_resource_path)
+ 			resource.set_meta("base_path", source_resource_path)
+@@ -260,11 +298,11 @@ func get_resource(json_file: JSON) -> Resource:
+ 			blend_mode = json["blend"]
+ 		elif source_json.has("blend"):
+ 			blend_mode = source_json["blend"]
+-		if use_cache and not is_variable:
++		if use_cache and not is_variable and force_properties.is_empty():
+ 			material_cache[json_file.resource_path] = blend_mode
+ 		set_material(blend_mode)
+ 	
+-	if cache.has(json_file.resource_path) == false and use_cache and not is_variable:
++	if cache.has(json_file.resource_path) == false and use_cache and not is_variable and force_properties.is_empty() and mode != ResourceMode.THEME:
+ 		cache[json_file.resource_path] = resource
+ 	
+ 	ignore_resource_from.clear()
+@@ -539,9 +577,17 @@ func get_variation_json(json := {}) -> Dictionary:
+ func get_config_file(resource_pack := "") -> void:
+ 	var config_file_path: String = Global.config_path.path_join("resource_packs/" + resource_pack + "/config.json")
+ 	if FileAccess.file_exists(config_file_path):
+-		config_to_use = JSONParser.parse_to_dict(config_file_path)
++		config_to_use = _parse_json_cached(config_file_path)
+ 
+ func get_resource_pack_path(res_path := "", resource_pack := "") -> String:
++	var memo_key := res_path + "|" + resource_pack
++	if _pack_path_cache.has(memo_key):
++		return _pack_path_cache[memo_key]
++	var result := _find_resource_pack_path(res_path, resource_pack)
++	_pack_path_cache[memo_key] = result
++	return result
++
++func _find_resource_pack_path(res_path: String, resource_pack: String) -> String:
+ 	var user_path := res_path.replace("res://Assets", Global.config_path.path_join("resource_packs/" + resource_pack))
+ 	user_path = user_path.replace(Global.config_path.path_join("custom_characters"), Global.config_path.path_join("resource_packs/" + resource_pack + "/Sprites/Players/CustomCharacters/"))
+ 	if FileAccess.file_exists(user_path):
+@@ -599,15 +645,34 @@ static func clear_cache() -> void:
+ 	active_flags.clear()
+ 	property_cache.clear()
+ 	sequences.clear()
++	_banks.clear()
++	_pack_path_cache.clear()
++	_json_cache.clear()
++	_file_cache.clear()
++	cache = {}
++	material_cache = {}
++	property_cache = {}
++	active_flags = []
++	state = ""
++
++## What clear_cache() did at every scene change besides caching, kept per
++## level: sequence positions start over and warnings may show again.
++static func reset_level_state() -> void:
++	surpress_warnings = null
++	sequences.clear()
+ 
+ func load_image_from_path(path := "") -> Texture2D:
+ 	if path.contains("res://"):
+ 		if path.contains("NULL"):
+ 			return null
+ 		return load(path)
++	if _file_cache.has(path):
++		return _file_cache[path]
+ 	var image = Image.new()
+ 	image.load(path)
+-	return ImageTexture.create_from_image(image)
++	var texture = ImageTexture.create_from_image(image)
++	_file_cache[path] = texture
++	return texture
+ 
+ func sync_metadata() -> void:
+ 	for i in sync:
+diff --git a/Scripts/Classes/LevelClass.gd b/Scripts/Classes/LevelClass.gd
+index 7940858..9a7baf3 100644
+--- a/Scripts/Classes/LevelClass.gd
++++ b/Scripts/Classes/LevelClass.gd
+@@ -163,7 +163,7 @@ func update_theme() -> void:
+ 			theme = Global.custom_campaign_jsons[Global.current_custom_campaign].world_themes[Global.world_num - 1][0]
+ 			theme_time = Global.custom_campaign_jsons[Global.current_custom_campaign].world_themes[Global.world_num - 1][1]
+ 		campaign = Global.current_campaign
+-		ResourceSetterNew.clear_cache()
++		ResourceSetterNew.reset_level_state() # Switch port: the cache is kept per state
+ 	Global.current_campaign = campaign
+ 	Global.level_theme = theme
+ 	Global.theme_time = theme_time
 diff --git a/Scripts/Classes/RomAssetRipper.gd b/Scripts/Classes/RomAssetRipper.gd
-index cc00d54d..66a42bb8 100644
+index cc00d54..66a42bb 100644
 --- a/Scripts/Classes/RomAssetRipper.gd
 +++ b/Scripts/Classes/RomAssetRipper.gd
 @@ -69,8 +69,6 @@ func draw_tile(
@@ -12,7 +221,7 @@ index cc00d54d..66a42bb8 100644
  				x += 1
  		y += 1
 diff --git a/Scripts/Classes/Singletons/DiscordManager.gd b/Scripts/Classes/Singletons/DiscordManager.gd
-index f09eec5a..4da378ff 100644
+index f09eec5..4da378f 100644
 --- a/Scripts/Classes/Singletons/DiscordManager.gd
 +++ b/Scripts/Classes/Singletons/DiscordManager.gd
 @@ -1,6 +1,6 @@
@@ -24,10 +233,10 @@ index f09eec5a..4da378ff 100644
  
  class DiscordRPCStub:
 diff --git a/Scripts/Classes/Singletons/Global.gd b/Scripts/Classes/Singletons/Global.gd
-index 25d0cb30..56a47838 100644
+index 8654de3..edf7f47 100644
 --- a/Scripts/Classes/Singletons/Global.gd
 +++ b/Scripts/Classes/Singletons/Global.gd
-@@ -227,6 +227,7 @@ func _ready() -> void:
+@@ -227,12 +227,14 @@ func _ready() -> void:
  	check_for_rom()
  	load_default_translations()
  	level_theme_changed.connect(load_default_translations)
@@ -35,7 +244,15 @@ index 25d0cb30..56a47838 100644
  
  func update_theme() -> void:
  	theme_override = ""
-@@ -495,6 +496,22 @@ func clear_saved_values() -> void:
+ 	time_override = ""
+ 	$ThemeGetter.update_resource()
+-	ResourceSetterNew.clear_cache()
++	# Switch port: the resource cache is kept per theme (see ResourceSetterNew)
++	ResourceSetterNew.reset_level_state()
+ 	level_theme_changed.emit()
+ 
+ func setup_config_dirs() -> void:
+@@ -495,27 +497,74 @@ func clear_saved_values() -> void:
  	lives = 3
  	player_power_states = "0000"
  
@@ -55,10 +272,36 @@ index 25d0cb30..56a47838 100644
 +	loading_label.hide()
 +	$Transition.add_child(loading_label) # last child: drawn above TransitionBlock
 +
++## Switch port: scenes requested ahead of a scene change load on a worker
++## thread (a spare CPU core) while the current scene keeps running; the change
++## then only has to build the scene.
++var _preloads := {}
++
++func preload_scene(path: String) -> void:
++	if path == "" or _preloads.has(path) or not ResourceLoader.exists(path):
++		return
++	if _preloads.size() >= 4: # drop finished preloads that were never used
++		for p in _preloads.keys():
++			if ResourceLoader.load_threaded_get_status(p) != ResourceLoader.THREAD_LOAD_IN_PROGRESS:
++				ResourceLoader.load_threaded_get(p)
++				_preloads.erase(p)
++	if ResourceLoader.load_threaded_request(path, "PackedScene") == OK:
++		_preloads[path] = true
++
++func _take_preloaded_scene(path: String) -> PackedScene:
++	if not _preloads.has(path):
++		return null
++	_preloads.erase(path)
++	return ResourceLoader.load_threaded_get(path) as PackedScene
++
  func transition_to_scene(scene_path = "") -> void:
  	fade_transition = bool(Settings.file.visuals.transition_animation)
  	if transitioning_scene:
-@@ -505,10 +522,12 @@ func transition_to_scene(scene_path = "") -> void:
+ 		return
+ 	transitioning_scene = true
++	if scene_path is String:
++		preload_scene(scene_path) # loads during the fade-out
+ 	if fade_transition:
  		freeze_screen()
  		$Transition/AnimationPlayer.play("FadeIn")
  		await $Transition/AnimationPlayer.animation_finished
@@ -71,7 +314,13 @@ index 25d0cb30..56a47838 100644
  		await get_tree().create_timer(0.1, true).timeout
  	if scene_path == null:
  		scene_path = "res://Scenes/Levels/CustomLevelBase.tscn"
-@@ -517,6 +536,7 @@ func transition_to_scene(scene_path = "") -> void:
+ 	if scene_path is String:
+-		get_tree().change_scene_to_file(scene_path)
++		var packed := _take_preloaded_scene(scene_path)
++		if packed != null:
++			get_tree().change_scene_to_packed(packed)
++		else:
++			get_tree().change_scene_to_file(scene_path)
  	elif scene_path is PackedScene:
  		get_tree().change_scene_to_packed(scene_path)
  	await get_tree().scene_changed
@@ -79,8 +328,88 @@ index 25d0cb30..56a47838 100644
  	await get_tree().create_timer(0.15, true).timeout
  	if fade_transition:
  		close_freeze()
+diff --git a/Scripts/Parts/LevelTransition.gd b/Scripts/Parts/LevelTransition.gd
+index 5881390..67f3c47 100644
+--- a/Scripts/Parts/LevelTransition.gd
++++ b/Scripts/Parts/LevelTransition.gd
+@@ -30,6 +30,10 @@ static var level_to_transition_to := "res://Scenes/Levels/World1/1-1.tscn":
+ func _ready() -> void:
+ 	Global.level_theme = "Underground"
+ 	value_cleanup()
++	# Switch port: start loading the next scene now, while this card shows
++	var next_scene = get_next_scene()
++	if next_scene is String:
++		Global.preload_scene(next_scene)
+ 	get_tree().call_group("PlayerGhosts", "delete")
+ 	get_tree().paused = false
+ 	AudioManager.stop_music_override(AudioManager.MUSIC_OVERRIDES.NONE, true)
+@@ -120,7 +124,7 @@ func value_cleanup() -> void:
+ 	WarpPipeArea.has_warped = false
+ 	Level.can_set_time = true
+ 	PipeArea.exiting_pipe_id = -1
+-	ResourceSetterNew.clear_cache()
++	ResourceSetterNew.reset_level_state() # Switch port: the cache is kept per state
+ 	AudioManager.current_level_theme = ""
+ 	Level.vine_return_level = ""
+ 	Level.vine_warp_level = ""
+@@ -156,16 +160,17 @@ func value_cleanup() -> void:
+ 
+ func transition() -> void:
+ 	Global.can_time_tick = true
++	Global.transition_to_scene(get_next_scene())
++
++## The scene transition() opens: a path, or a sub-area (custom levels)
++func get_next_scene():
+ 	if Global.current_game_mode == Global.GameMode.CUSTOM_LEVEL or Global.in_custom_campaign():
+-		Global.transition_to_scene(LevelEditor.sub_areas[Checkpoint.sublevel_id])
+-	else:
+-		if PIPE_CUTSCENE_LEVELS[Global.current_campaign].has([Global.world_num, Global.level_num]) and not PipeCutscene.seen_cutscene and [Global.GameMode.BOO_RACE, Global.GameMode.MARATHON_PRACTICE].has(Global.current_game_mode) == false:
+-			if PIPE_CUTSCENE_OVERRIDE[Global.current_campaign].has([Global.world_num, Global.level_num]):
+-				Global.transition_to_scene(PIPE_CUTSCENE_OVERRIDE[Global.current_campaign][[Global.world_num, Global.level_num]])
+-			else:
+-				Global.transition_to_scene("res://Scenes/Levels/PipeCutscene.tscn")
+-		else:
+-			Global.transition_to_scene(level_to_transition_to)
++		return LevelEditor.sub_areas[Checkpoint.sublevel_id]
++	if PIPE_CUTSCENE_LEVELS[Global.current_campaign].has([Global.world_num, Global.level_num]) and not PipeCutscene.seen_cutscene and [Global.GameMode.BOO_RACE, Global.GameMode.MARATHON_PRACTICE].has(Global.current_game_mode) == false:
++		if PIPE_CUTSCENE_OVERRIDE[Global.current_campaign].has([Global.world_num, Global.level_num]):
++			return PIPE_CUTSCENE_OVERRIDE[Global.current_campaign][[Global.world_num, Global.level_num]]
++		return "res://Scenes/Levels/PipeCutscene.tscn"
++	return level_to_transition_to
+ 
+ func show_best_time() -> void:
+ 	var best_time = SpeedrunHandler.best_time
+diff --git a/Scripts/Parts/ModsTransfer.gd b/Scripts/Parts/ModsTransfer.gd
+index 39f45fe..d2e5c5c 100644
+--- a/Scripts/Parts/ModsTransfer.gd
++++ b/Scripts/Parts/ModsTransfer.gd
+@@ -6,6 +6,12 @@ static func find_mods_in_old_path() -> Array:
+ 	
+ 	var exe_path := OS.get_executable_path()
+ 	var exe_dir  := exe_path.get_base_dir()
++	# Switch/Android: the executable path is just "apk", so the "old" folder
++	# would be "mods" relative to the cwd, which the Switch wrapper maps onto
++	# user://mods itself: every mod would be moved onto itself (crash, or a
++	# wiped zip). There is no old install to migrate from there.
++	if OS.has_feature("android") or exe_dir.is_empty():
++		return arr
+ 	var old_path := exe_dir.path_join("mods")
+ 	
+ 	for mod in DirAccess.get_files_at(old_path):
+@@ -44,6 +50,11 @@ static func move_file(path := "", move_to := "") -> void:
+ 		return
+ 	
+ 	var pasted := FileAccess.open(move_to, FileAccess.WRITE)
++	# release builds don't null-check typed calls: never call into a null FileAccess
++	if pasted == null:
++		Global.log_error("GML Mod: \"%s\" has not been moved due to an error! CODE: %s" % [path.get_file(), error_string(FileAccess.get_open_error())])
++		source.close()
++		return
+ 	var success := pasted.store_buffer(source.get_buffer(source.get_length()))
+ 	
+ 	if not success:
 diff --git a/Scripts/Parts/ResourcePackLoader.gd b/Scripts/Parts/ResourcePackLoader.gd
-index 10ea6d16..496d7fe8 100644
+index 10ea6d1..496d7fe 100644
 --- a/Scripts/Parts/ResourcePackLoader.gd
 +++ b/Scripts/Parts/ResourcePackLoader.gd
 @@ -35,7 +35,9 @@ func create_container(resource_pack := "") -> void:
@@ -94,8 +423,28 @@ index 10ea6d16..496d7fe8 100644
  	container.pack_id = resource_pack.replace(Global.config_path.path_join("resource_packs"), "").trim_prefix("/")
  	$"../ScrollContainer/VBoxContainer".add_child(container)
  	containers.append(container)
+diff --git a/Scripts/Parts/TitleScreen.gd b/Scripts/Parts/TitleScreen.gd
+index 3b9a57f..64cb1c8 100644
+--- a/Scripts/Parts/TitleScreen.gd
++++ b/Scripts/Parts/TitleScreen.gd
+@@ -48,6 +48,15 @@ func _ready() -> void:
+ 	Global.current_level = null
+ 	Global.world_num = clamp(Global.world_num, 1, get_world_count())
+ 	update_title()
++	# Switch port: while the title screen idles, load what starting the game
++	# opens next on a spare core (its scripts compile as part of the load)
++	get_tree().create_timer(1.5).timeout.connect(_warm_up_next_scenes)
++
++func _warm_up_next_scenes() -> void:
++	if not is_inside_tree():
++		return
++	Global.preload_scene("res://Scenes/Levels/LevelTransition.tscn")
++	Global.preload_scene(Level.get_scene_string(Global.world_num, Global.level_num))
+ 
+ func update_title() -> void:
+ 	SaveManager.apply_save(SaveManager.load_save(Global.current_campaign))
 diff --git a/Scripts/UI/RomVerifier.gd b/Scripts/UI/RomVerifier.gd
-index 359e2526..949570f3 100644
+index 359e252..949570f 100644
 --- a/Scripts/UI/RomVerifier.gd
 +++ b/Scripts/UI/RomVerifier.gd
 @@ -41,14 +41,29 @@ func _ready() -> void:
@@ -137,7 +486,7 @@ index 359e2526..949570f3 100644
  func on_file_dropped(files: PackedStringArray) -> void:
  	for file in files:
 diff --git a/addons/mod_loader/api/log.gd b/addons/mod_loader/api/log.gd
-index f9fedc8f..62e43c60 100644
+index f9fedc8..62e43c6 100644
 --- a/addons/mod_loader/api/log.gd
 +++ b/addons/mod_loader/api/log.gd
 @@ -518,6 +518,9 @@ static func _get_date_time_string() -> String:
@@ -158,3 +507,50 @@ index f9fedc8f..62e43c60 100644
  	log_file.store_string('%s Created log' % _get_date_string())
  	log_file.close()
  
+diff --git a/addons/mod_loader/internal/hooks.gd b/addons/mod_loader/internal/hooks.gd
+index 4e7b44d..3fef81a 100644
+--- a/addons/mod_loader/internal/hooks.gd
++++ b/addons/mod_loader/internal/hooks.gd
+@@ -9,6 +9,10 @@ extends Object
+ const LOG_NAME := "ModLoader:Hooks"
+ 
+ static var any_mod_hooked := false
++## Hook hashes that have at least one hook. Hooked methods check this, so on
++## the Switch only the methods a mod actually hooks pay for call_hooks();
++## every other method calls its vanilla code directly.
++static var hooked_hashes := {}
+ 
+ 
+ ## Internal ModLoader method. [br]
+@@ -16,6 +20,7 @@ static var any_mod_hooked := false
+ static func add_hook(mod_callable: Callable, script_path: String, method_name: String) -> void:
+ 	any_mod_hooked = true
+ 	var hash := get_hook_hash(script_path, method_name)
++	hooked_hashes[hash] = true
+ 	if not ModLoaderStore.modding_hooks.has(hash):
+ 		ModLoaderStore.modding_hooks[hash] = []
+ 	ModLoaderStore.modding_hooks[hash].push_back(mod_callable)
+diff --git a/addons/mod_loader/internal/mod_hook_preprocessor.gd b/addons/mod_loader/internal/mod_hook_preprocessor.gd
+index bf6b107..2f7f2d9 100644
+--- a/addons/mod_loader/internal/mod_hook_preprocessor.gd
++++ b/addons/mod_loader/internal/mod_hook_preprocessor.gd
+@@ -396,7 +396,9 @@ static func build_mod_hook_string(
+ 	var static_string := "static " if is_static else ""
+ 	var await_string := "await " if is_async else ""
+ 	var async_string := "_async" if is_async else ""
+-	var hook_check := "if _ModLoaderHooks.any_mod_hooked:\n\t\t" if enable_hook_check else ""
++	# Switch: check this method's own hash, not just "any mod hooked anything",
++	# so methods no mod hooks skip call_hooks() (arg array + callv) entirely
++	var hook_check := ("if _ModLoaderHooks.any_mod_hooked and _ModLoaderHooks.hooked_hashes.has(%d):\n\t\t" % hook_id) if enable_hook_check else ""
+ 	var hook_check_else := get_hook_check_else_string(
+ 			return_string, await_string, method_prefix, method_name, method_arg_string_names_only
+ 		) if enable_hook_check else ""
+diff --git a/addons/mod_loader/options/profiles/default.tres b/addons/mod_loader/options/profiles/default.tres
+index b08e922..c285476 100644
+--- a/addons/mod_loader/options/profiles/default.tres
++++ b/addons/mod_loader/options/profiles/default.tres
+@@ -4,3 +4,4 @@
+ 
+ [resource]
+ script = ExtResource("1")
++log_level = 2

@@ -60,7 +60,7 @@ int __android_log_print(int prio, const char *tag, const char *fmt, ...) {
   va_start(list, fmt);
   vsnprintf(string, sizeof(string), fmt, list);
   va_end(list);
-  if (prio >= 6)
+  if (prio >= 7) // FATAL writes through; errors are buffered (see godot_shim.c)
     debugPrintf("[%s] %s\n", tag ? tag : "", string);
   else
     debugPrintfLazy("[%s] %s\n", tag ? tag : "", string);
@@ -259,10 +259,45 @@ int smbr_engine_threads(Thread **out_thr, void **out_entry, int max) {
   return n;
 }
 
+// Engine threads (Godot's worker pool, threaded resource loads) come through
+// newlib's pthread_create, which libnx starts on the process's default core:
+// the game thread's core, at a lower priority than the game thread, so they
+// only ran while the game thread waited. Background loading needs them on the
+// other cores. smbr_set_engine_cores() runs on the game thread before the
+// engine starts any thread.
+static u32 s_engine_core_mask; // 0 = leave threads where libnx put them
+static int s_engine_cores[4], s_engine_ncores, s_engine_next;
+
+void smbr_set_engine_cores(int game_core) {
+  u64 allowed = 0;
+  if (R_FAILED(svcGetInfo(&allowed, InfoType_CoreMask, CUR_PROCESS_HANDLE, 0)))
+    allowed = 0x7;
+  allowed &= 0x7; // core 3 belongs to the system
+  u32 mask = (u32)allowed & ~(1u << game_core);
+  if (!mask) {
+    debugPrintf("[threads] game thread on core %d; no other core for engine threads\n", game_core);
+    return;
+  }
+  s_engine_ncores = 0;
+  for (int c = 0; c < 4; c++)
+    if (mask & (1u << c)) s_engine_cores[s_engine_ncores++] = c;
+  s_engine_core_mask = mask;
+  debugPrintf("[threads] game thread on core %d; engine threads on cores mask 0x%x\n", game_core, mask);
+}
+
+static void place_engine_thread(void) {
+  if (!s_engine_core_mask) return;
+  // spread ideal cores round-robin; the mask lets the kernel move a thread
+  // to whichever of those cores is idle
+  const int core = s_engine_cores[__atomic_fetch_add(&s_engine_next, 1, __ATOMIC_RELAXED) % s_engine_ncores];
+  svcSetThreadCoreMask(threadGetCurHandle(), core, s_engine_core_mask);
+}
+
 static void *thread_trampoline(void *p) {
   ThreadStart ts = *(ThreadStart *)p;
   free(p);
   tls_setup_guard();
+  place_engine_thread();
 
   int slot = -1;
   mutexLock(&s_game_threads_lock);
@@ -354,10 +389,14 @@ static int lstat_fake(const char *path, void *st) {
   struct stat in;
   char sb[640];
   path = sandbox_path(path, sb, sizeof(sb));
-  if (fs_neg_lookup(path)) { errno = ENOENT; return -1; }
-  if (stat(path, &in) != 0) { // no symlinks on fatfs: lstat == stat
-    if (errno == ENOENT) fs_neg_add(path);
-    return -1;
+  const int known = fs_lookup(path, &in);
+  if (known < 0) { errno = ENOENT; return -1; }
+  if (!known) {
+    if (stat(path, &in) != 0) { // no symlinks on fatfs: lstat == stat
+      if (errno == ENOENT) fs_note_missing(path);
+      return -1;
+    }
+    fs_note_stat(path, &in);
   }
   fill_bionic_stat(&in, st);
   return 0;

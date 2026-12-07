@@ -36,11 +36,19 @@ int pthread_sigmask_fake(int how, const void *set, void *oldset);
 
 int stat_fake(const char *path, void *st);
 
-// filesystem lookup caches (negative stat cache + missing-directory cache);
-// fs_cache_invalidate() must be called before anything that can create,
-// rename or delete files
-int  fs_neg_lookup(const char *path);
-void fs_neg_add(const char *path);
+// filesystem lookup caches (directory listings + negative stat cache).
+// fs_cache_invalidate_path() must be called with the path before anything
+// that can create, rename or delete it (both paths of a rename), and
+// fs_cache_forget() before opening an existing file for writing;
+// fs_cache_invalidate() drops everything, for changes at an unknown path
+struct stat;
+int  fs_lookup(const char *path, struct stat *out); // -1 missing, 1 cached stat in *out, 0 unknown
+int  fs_exists(const char *path);         // -1 missing, 1 exists, 0 unknown (no SD access)
+int  fs_dir_missing(const char *path);    // 1: path's whole directory doesn't exist
+void fs_note_missing(const char *path);   // a lookup just failed with ENOENT
+void fs_note_stat(const char *path, const struct stat *st); // a stat just succeeded
+void fs_cache_forget(const char *path);   // path's contents are about to change
+void fs_cache_invalidate_path(const char *path);
 void fs_cache_invalidate(void);
 
 // locale (ignore the locale arg, use the C versions)
