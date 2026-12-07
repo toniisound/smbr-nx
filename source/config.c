@@ -20,7 +20,8 @@
   CONFIG_VAR_INT(screen_width); \
   CONFIG_VAR_INT(screen_height); \
   CONFIG_VAR_INT(boost); \
-  CONFIG_VAR_INT(verbose);
+  CONFIG_VAR_INT(verbose); \
+  CONFIG_VAR_INT(profile);
 
 Config config;
 

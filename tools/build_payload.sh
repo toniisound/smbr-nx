@@ -90,6 +90,10 @@ src = pathlib.Path(sys.argv[1])
 pg = src / "project.godot"
 s = pg.read_text()
 s = s.replace('"res://addons/discord-rpc-gd/plugin.cfg", ', "")
+# the mod loader's export plugin hooks scripts at export time, but its output
+# is lost once scripts become binary tokens; tools/prehook_scripts.gd does that
+# job before the export instead (see step 4)
+s = s.replace('"res://addons/mod_loader/_export_plugin/plugin.cfg", ', "")
 if "import_etc2_astc" not in s:
     s = s.replace("[rendering]\n", "[rendering]\n\ntextures/vram_compression/import_etc2_astc=true\n", 1)
 pg.write_text(s)
@@ -135,6 +139,22 @@ EOF
 log "Importing project (2 passes)"
 "$GODOT_BIN" --headless --import --path "$SRC" > "$WORK/import1.log" 2>&1 || true
 "$GODOT_BIN" --headless --import --path "$SRC" > "$WORK/import2.log" 2>&1 || true
+
+# Mod-loader hooks go into the script source before the export, so the binary
+# tokens (script_export_mode=2, fast loading on the Switch) carry them and
+# hook-based mods work. Needs the class cache from the import passes.
+log "Adding mod-loader hooks to the game scripts"
+cp "$TOOLS_DIR/prehook_scripts.gd" "$SRC/prehook_scripts.gd"
+PREHOOK_RC=0
+mkdir -p "$WORK/prehook-home"
+HOME="$WORK/prehook-home" "$GODOT_BIN" --headless --path "$SRC" -s res://prehook_scripts.gd > "$WORK/prehook.log" 2>&1 || PREHOOK_RC=$?
+rm -f "$SRC/prehook_scripts.gd" "$SRC/prehook_scripts.gd.uid"
+if [ "$PREHOOK_RC" != 0 ] || ! grep -q '^PREHOOK: hooked' "$WORK/prehook.log"; then
+  echo "!! adding mod-loader hooks failed (see $WORK/prehook.log):" >&2
+  grep -E 'PREHOOK|SCRIPT ERROR|Parse Error' "$WORK/prehook.log" | head -20 >&2
+  exit 1
+fi
+grep '^PREHOOK: hooked' "$WORK/prehook.log"
 
 log "Exporting game.pck"
 "$GODOT_BIN" --headless --path "$SRC" --export-pack "Switch (Android pck)" "$OUT_DIR/game.pck" > "$WORK/export.log" 2>&1

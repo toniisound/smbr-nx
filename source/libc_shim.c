@@ -16,6 +16,8 @@
 #include <malloc.h>
 #include <time.h>
 #include <sys/stat.h>
+#include <dirent.h>
+#include <strings.h>
 #include <switch.h>
 
 #include "config.h"
@@ -129,9 +131,14 @@ int stat_fake(const char *path, void *st) {
   path = sandbox_path(path, sb, sizeof(sb));
   char buf[640];
   const char *p = obb_resolve(path, buf, sizeof(buf));
-  if (fs_neg_lookup(p)) { errno = ENOENT; return -1; }
-  int rc = stat(p, &in);
-  if (rc != 0 && errno == ENOENT) fs_neg_add(p);
+  const int known = fs_lookup(p, &in);
+  if (known < 0) { errno = ENOENT; return -1; }
+  int rc = 0;
+  if (!known) {
+    rc = stat(p, &in);
+    if (rc == 0) fs_note_stat(p, &in);
+    else if (errno == ENOENT) fs_note_missing(p);
+  }
 #if VERBOSE_IO
   debugPrintf("stat(\"%s\"%s) -> %d\n", path, p != path ? " [obb->main.obb]" : "", rc);
 #endif
@@ -381,8 +388,12 @@ int open_fake(const char *path, int flags, ...) {
     return URANDOM_FD;
   char sb[640];
   path = sandbox_path(path, sb, sizeof(sb));
-  if ((flags & O_ACCMODE) != O_RDONLY || (flags & (O_CREAT | O_TRUNC)))
-    fs_cache_invalidate(); // may create/modify a file
+  // the caches only record which paths exist: only O_CREAT can change that
+  // (writing or truncating an existing file doesn't)
+  if (flags & O_CREAT)
+    fs_cache_invalidate_path(path);
+  else if ((flags & O_ACCMODE) != O_RDONLY || (flags & O_TRUNC))
+    fs_cache_forget(path); // its size and time will change
   char buf[640];
   const char *p = ((flags & O_ACCMODE) == O_RDONLY) ? obb_resolve(path, buf, sizeof(buf)) : path;
   int fd = open(p, flags, mode);
@@ -406,9 +417,13 @@ int access_fake(const char *path, int mode) {
   path = sandbox_path(path, sb, sizeof(sb));
   char buf[640];
   const char *p = obb_resolve(path, buf, sizeof(buf));
-  if (fs_neg_lookup(p)) { errno = ENOENT; return -1; }
+  const int known = fs_exists(p);
+  if (known < 0) { errno = ENOENT; return -1; }
+  // existence and readability (FAT has no permissions) come from the caches;
+  // Godot's file_exists() calls access() and then stat() for every probe
+  if (known > 0 && !(mode & (W_OK | X_OK))) return 0;
   const int rc = access(p, mode);
-  if (rc != 0 && errno == ENOENT) fs_neg_add(p);
+  if (rc != 0 && errno == ENOENT) fs_note_missing(p);
   return rc;
 }
 
@@ -595,96 +610,411 @@ static FILE *fopen_region_fallback(const char *path, const char *mode) {
   return NULL;
 }
 
-// large stream buffer: the engine issues many small reads/seeks against the
-// game archives and fsdev round trips dominate otherwise.
-// Negative directory cache: the game probes each asset in ~6 override
-// directories, 5 of which don't exist on the SD (their content lives in the
-// OBB). A failed fopen into a missing directory still costs an SD directory
-// lookup; remember which directories exist and short-circuit the rest.
-#define DIRCACHE_N 64
-static struct { char dir[256]; int exists; } s_dircache[DIRCACHE_N];
-static int s_dircache_n;
-static Mutex s_dircache_lock; // zero-initialized == unlocked (libnx)
+// ---------------------------------------------------------------------------
+// Filesystem lookup caches. SMB1R's resource-pack system asks "is there an
+// override for this file?" in every enabled pack for nearly every resource it
+// loads (FileAccess.file_exists -> stat): 5,000-40,000 probes per scene load,
+// almost all answered "no", and each one costs an SD round trip (~45 us).
+//
+// 1. Directory listings: the first probe into a directory reads the whole
+//    directory once (or learns that it doesn't exist); later probes into it are
+//    answered from memory. FAT names are case-insensitive, and so are lookups.
+// 2. Negative stat cache: single paths known not to exist, for directories too
+//    big to list.
+//
+// Every shim that can create, rename or delete something calls
+// fs_cache_invalidate_path() with the path first; that drops only what the
+// change can affect: cached entries at or below the path, and the listing of
+// its parent directory. A generation counter keeps a listing that was being
+// read during such a change from being stored.
+// ---------------------------------------------------------------------------
 
-// Negative stat cache: paths known NOT to exist. SMB1R's resource-pack system
-// asks "is there an override for this sprite?" thousands of times per scene
-// load (FileAccess.file_exists -> stat), almost always answered "no", and each
-// miss is an SD directory walk. Both this and the directory cache above are
-// dropped wholesale by fs_cache_invalidate(), which every shim that can create,
-// rename or delete files calls first, so a cached "missing" is never stale.
-#define NEGCACHE_N 4096
-static char *s_neg[NEGCACHE_N];
-static int s_neg_n;
-static Mutex s_neg_lock;
+static Mutex s_fs_lock; // zero-initialized == unlocked (libnx); guards both caches
+static u32 s_fs_gen;    // bumped by every invalidation
 
-static u32 neg_hash(const char *p) {
+// paths with and without the default "sdmc:" device name are the same file
+static const char *fs_key(const char *p) {
+  return strncasecmp(p, "sdmc:", 5) == 0 ? p + 5 : p;
+}
+
+static u32 ci_hash(const char *p, size_t n) {
   u32 h = 2166136261u;
-  while (*p) { h ^= (u8)*p++; h *= 16777619u; }
+  for (size_t i = 0; i < n && p[i]; i++) {
+    unsigned c = (u8)p[i];
+    if (c >= 'A' && c <= 'Z') c += 32;
+    h ^= c;
+    h *= 16777619u;
+  }
   return h;
 }
 
-int fs_neg_lookup(const char *path) {
-  if (!path) return 0;
-  const u32 h = neg_hash(path) & (NEGCACHE_N - 1);
-  int hit = 0;
-  mutexLock(&s_neg_lock);
-  for (int i = 0; i < NEGCACHE_N; i++) {
-    const char *e = s_neg[(h + i) & (NEGCACHE_N - 1)];
-    if (!e) break;
-    if (!strcmp(e, path)) { hit = 1; break; }
+// absolute, ASCII-only, no "//", "/./" or "/../" (FAT also folds the case of
+// non-ASCII names; strcasecmp doesn't, so those are never cached by listing)
+static int path_plain(const char *p) {
+  if (p[0] != '/') return 0;
+  for (const char *c = p; *c; c++) {
+    if ((u8)*c >= 0x80) return 0;
+    if (c[0] == '/' && (c[1] == '/' || (c[1] == '.' && (!c[2] || c[2] == '/' || (c[2] == '.' && (!c[3] || c[3] == '/'))))))
+      return 0;
   }
-  mutexUnlock(&s_neg_lock);
-  return hit;
+  return 1;
 }
 
-void fs_neg_add(const char *path) {
+// key k (n chars, case-insensitive) is p or lies below p
+static int key_under(const char *k, const char *p, size_t n) {
+  return strncasecmp(k, p, n) == 0 && (k[n] == 0 || k[n] == '/');
+}
+
+// ---- path table: open addressing, cleared when 3/4 full ----
+// Each entry is a path known not to exist (st == NULL) or a path's cached stat
+// result. 65536 slots: a scene load with several resource packs probes
+// 5,000-60,000 paths (most of them found in BaseAssets), and the table starts
+// over at 3/4 full
+#define FSCACHE_N 65536
+typedef struct { char *path; struct stat *st; } FsEnt;
+static FsEnt s_ent[FSCACHE_N];
+static int s_ent_n;
+
+static u32 ent_home(const char *path) {
+  return ci_hash(fs_key(path), (size_t)-1) & (FSCACHE_N - 1);
+}
+
+static int ent_find_locked(const char *path) {
+  const char *k = fs_key(path);
+  for (u32 i = ent_home(path), probes = 0; probes < FSCACHE_N; i = (i + 1) & (FSCACHE_N - 1), probes++) {
+    if (!s_ent[i].path) return -1;
+    if (!strcasecmp(fs_key(s_ent[i].path), k)) return (int)i;
+  }
+  return -1;
+}
+
+// takes ownership of dup and st
+static void ent_insert_locked(char *dup, struct stat *st) {
+  const char *k = fs_key(dup);
+  for (u32 i = ent_home(dup), probes = 0; probes < FSCACHE_N; i = (i + 1) & (FSCACHE_N - 1), probes++) {
+    FsEnt *e = &s_ent[i];
+    if (!e->path) { e->path = dup; e->st = st; s_ent_n++; return; }
+    if (!strcasecmp(fs_key(e->path), k)) { free(e->st); e->st = st; free(dup); return; }
+  }
+  free(dup);
+  free(st);
+}
+
+static void ent_clear_locked(void) {
+  for (int i = 0; i < FSCACHE_N; i++) {
+    free(s_ent[i].path); free(s_ent[i].st);
+    s_ent[i].path = NULL; s_ent[i].st = NULL;
+  }
+  s_ent_n = 0;
+}
+
+// delete slot i, shifting later entries of the probe run back (linear probing
+// can't have holes inside a run)
+static void ent_remove_at_locked(u32 i) {
+  free(s_ent[i].path); free(s_ent[i].st);
+  s_ent[i].path = NULL; s_ent[i].st = NULL;
+  s_ent_n--;
+  for (u32 j = (i + 1) & (FSCACHE_N - 1); s_ent[j].path; j = (j + 1) & (FSCACHE_N - 1)) {
+    const u32 h = ent_home(s_ent[j].path);
+    // move j into the hole at i unless its home lies cyclically in (i, j]
+    const int stays = (i <= j) ? (i < h && h <= j) : (i < h || h <= j);
+    if (!stays) {
+      s_ent[i] = s_ent[j];
+      s_ent[j].path = NULL; s_ent[j].st = NULL;
+      i = j;
+    }
+  }
+}
+
+static void ent_insert_new_locked(char *dup, struct stat *st) {
+  if (s_ent_n >= FSCACHE_N * 3 / 4) ent_clear_locked(); // keep probing short
+  ent_insert_locked(dup, st);
+}
+
+// ---- directory listings: chained hash of directories ----
+#define DL_BUCKETS   4096
+#define DL_MAX_DIRS  16384 // beyond this, start over
+#define DL_MAX_NAMES 4096  // bigger directories aren't listed (real stat)
+
+enum { DL_MISSING, DL_LISTED, DL_UNLISTED };
+
+typedef struct DirList {
+  struct DirList *next;
+  u32 hash;     // ci_hash of the key
+  int state;
+  u32 cap;      // name slots, a power of two (DL_LISTED only)
+  char **names; // open-addressing set of entry names
+  char dir[];   // directory path as probed (key: fs_key(dir))
+} DirList;
+
+static DirList *s_dl[DL_BUCKETS];
+static int s_dl_n;
+
+static void dl_free(DirList *d) {
+  if (d->names) {
+    for (u32 i = 0; i < d->cap; i++) free(d->names[i]);
+    free(d->names);
+  }
+  free(d);
+}
+
+static void dl_clear_locked(void) {
+  for (int b = 0; b < DL_BUCKETS; b++) {
+    DirList *d = s_dl[b];
+    while (d) { DirList *n = d->next; dl_free(d); d = n; }
+    s_dl[b] = NULL;
+  }
+  s_dl_n = 0;
+}
+
+static DirList *dl_find_locked(const char *key, size_t n, u32 h) {
+  for (DirList *d = s_dl[h & (DL_BUCKETS - 1)]; d; d = d->next) {
+    if (d->hash != h) continue;
+    const char *k = fs_key(d->dir);
+    if (strlen(k) == n && strncasecmp(k, key, n) == 0) return d;
+  }
+  return NULL;
+}
+
+static int dl_has_name(const DirList *d, const char *name) {
+  const u32 m = d->cap - 1;
+  for (u32 i = ci_hash(name, (size_t)-1) & m, probes = 0; probes < d->cap; i = (i + 1) & m, probes++) {
+    if (!d->names[i]) return 0;
+    if (!strcasecmp(d->names[i], name)) return 1;
+  }
+  return 0;
+}
+
+static void dl_add_name(DirList *d, const char *name) {
+  const u32 m = d->cap - 1;
+  for (u32 i = ci_hash(name, (size_t)-1) & m;; i = (i + 1) & m) {
+    if (!d->names[i]) { d->names[i] = strdup(name); return; }
+    if (!strcasecmp(d->names[i], name)) return;
+  }
+}
+
+// read a directory (no lock held: this is the SD access)
+static DirList *dl_build(const char *dir, size_t n, u32 h) {
+  DirList *d = calloc(1, sizeof(*d) + n + 1);
+  if (!d) return NULL;
+  memcpy(d->dir, dir, n);
+  d->hash = h;
+  DIR *dp = opendir(d->dir);
+  if (!dp) {
+    d->state = (errno == ENOENT || errno == ENOTDIR) ? DL_MISSING : DL_UNLISTED;
+    return d;
+  }
+  // collect first, then size the set (load factor <= 1/2)
+  u32 cnt = 0, alloc = 64;
+  char **tmp = malloc(alloc * sizeof(*tmp));
+  struct dirent *de = NULL;
+  while (tmp && (de = readdir(dp)) != NULL) {
+    if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
+    if (cnt == DL_MAX_NAMES) { cnt++; break; }
+    if (cnt == alloc) {
+      char **t2 = realloc(tmp, (alloc *= 2) * sizeof(*tmp));
+      if (!t2) break;
+      tmp = t2;
+    }
+    if (!(tmp[cnt] = strdup(de->d_name))) break;
+    cnt++;
+  }
+  const int complete = tmp && de == NULL; // read to the end, no allocation failure
+  closedir(dp);
+  if (complete) {
+    u32 cap = 16;
+    while (cap < cnt * 2) cap *= 2;
+    d->names = calloc(cap, sizeof(*d->names));
+    if (d->names) {
+      d->cap = cap;
+      d->state = DL_LISTED;
+      for (u32 i = 0; i < cnt; i++) dl_add_name(d, tmp[i]);
+    }
+  }
+  if (!d->names) d->state = DL_UNLISTED;
+  if (tmp) {
+    for (u32 i = 0; i < cnt && i < DL_MAX_NAMES; i++) free(tmp[i]);
+    free(tmp);
+  }
+  return d;
+}
+
+// what the listing of path's directory says about it
+enum { DLQ_DIR_MISSING = -2, DLQ_NAME_MISSING = -1, DLQ_UNKNOWN = 0, DLQ_PRESENT = 1 };
+
+static int dl_answer(const DirList *d, const char *name) {
+  if (d->state == DL_MISSING) return DLQ_DIR_MISSING;
+  if (d->state != DL_LISTED) return DLQ_UNKNOWN;
+  return dl_has_name(d, name) ? DLQ_PRESENT : DLQ_NAME_MISSING;
+}
+
+static int dl_query(const char *path) {
+  const char *key = fs_key(path);
+  if (!path_plain(key)) return DLQ_UNKNOWN;
+  const char *slash = strrchr(key, '/');
+  if (slash == key || !slash[1]) return DLQ_UNKNOWN; // top-level entry, or a trailing '/'
+  const char *name = slash + 1;
+  const size_t kn = (size_t)(slash - key);         // the directory's key
+  const size_t dn = (size_t)(slash - path);        // the directory as probed
+  const u32 h = ci_hash(key, kn);
+
+  mutexLock(&s_fs_lock);
+  DirList *d = dl_find_locked(key, kn, h);
+  if (!d) {
+    const u32 gen = s_fs_gen;
+    mutexUnlock(&s_fs_lock);
+    DirList *nd = dl_build(path, dn, h);
+    if (!nd) return DLQ_UNKNOWN;
+    mutexLock(&s_fs_lock);
+    d = dl_find_locked(key, kn, h);
+    if (d || s_fs_gen != gen) {
+      // another thread listed it first, or something changed meanwhile:
+      // answer from what was just read, but only store a still-valid listing
+      if (!d) {
+        mutexUnlock(&s_fs_lock);
+        const int r = dl_answer(nd, name);
+        dl_free(nd);
+        return r;
+      }
+      dl_free(nd);
+    } else {
+      if (s_dl_n >= DL_MAX_DIRS) dl_clear_locked();
+      DirList **b = &s_dl[h & (DL_BUCKETS - 1)];
+      nd->next = *b;
+      *b = nd;
+      s_dl_n++;
+      d = nd;
+    }
+  }
+  const int r = dl_answer(d, name);
+  mutexUnlock(&s_fs_lock);
+  return r;
+}
+
+int fs_lookup(const char *path, struct stat *out) {
+  if (!path) return 0;
+  mutexLock(&s_fs_lock);
+  const int i = ent_find_locked(path);
+  int r = 0;
+  if (i >= 0) {
+    if (s_ent[i].st) { if (out) *out = *s_ent[i].st; r = 1; }
+    else r = -1;
+  }
+  mutexUnlock(&s_fs_lock);
+  if (r) return r;
+  return dl_query(path) < 0 ? -1 : 0;
+}
+
+int fs_exists(const char *path) {
+  if (!path) return 0;
+  mutexLock(&s_fs_lock);
+  const int i = ent_find_locked(path);
+  const int r = i < 0 ? 0 : s_ent[i].st ? 1 : -1;
+  mutexUnlock(&s_fs_lock);
+  if (r) return r;
+  const int q = dl_query(path);
+  return q < 0 ? -1 : q == DLQ_PRESENT ? 1 : 0;
+}
+
+int fs_dir_missing(const char *path) {
+  return path && dl_query(path) == DLQ_DIR_MISSING;
+}
+
+void fs_note_missing(const char *path) {
   if (!path) return;
-  mutexLock(&s_neg_lock);
-  if (s_neg_n >= NEGCACHE_N * 3 / 4) { // keep probing short: start over
-    for (int i = 0; i < NEGCACHE_N; i++) { free(s_neg[i]); s_neg[i] = NULL; }
-    s_neg_n = 0;
-  }
-  const u32 h = neg_hash(path) & (NEGCACHE_N - 1);
-  for (int i = 0; i < NEGCACHE_N; i++) {
-    char **slot = &s_neg[(h + i) & (NEGCACHE_N - 1)];
-    if (!*slot) { *slot = strdup(path); if (*slot) s_neg_n++; break; }
-    if (!strcmp(*slot, path)) break;
-  }
-  mutexUnlock(&s_neg_lock);
+  char *dup = strdup(path);
+  if (!dup) return;
+  mutexLock(&s_fs_lock);
+  ent_insert_new_locked(dup, NULL);
+  mutexUnlock(&s_fs_lock);
+}
+
+void fs_note_stat(const char *path, const struct stat *st) {
+  if (!path || !st || !(S_ISREG(st->st_mode) || S_ISDIR(st->st_mode))) return;
+  // a file changed in the last few seconds may still be being written through
+  // a handle opened earlier: don't freeze its size/time (FAT times are 2 s
+  // granular; a clock that isn't set disables this check)
+  const time_t now = time(NULL);
+  if (now > 1000000000 && st->st_mtime + 4 >= now) return;
+  char *dup = strdup(path);
+  struct stat *c = malloc(sizeof(*c));
+  if (!dup || !c) { free(dup); free(c); return; }
+  *c = *st;
+  mutexLock(&s_fs_lock);
+  ent_insert_new_locked(dup, c);
+  mutexUnlock(&s_fs_lock);
+}
+
+void fs_cache_forget(const char *path) {
+  if (!path) return;
+  if (!path_plain(fs_key(path))) { fs_cache_invalidate(); return; }
+  mutexLock(&s_fs_lock);
+  const int i = ent_find_locked(path);
+  if (i >= 0) ent_remove_at_locked((u32)i);
+  mutexUnlock(&s_fs_lock);
 }
 
 void fs_cache_invalidate(void) {
-  mutexLock(&s_neg_lock);
-  for (int i = 0; i < NEGCACHE_N; i++) { free(s_neg[i]); s_neg[i] = NULL; }
-  s_neg_n = 0;
-  mutexUnlock(&s_neg_lock);
-  mutexLock(&s_dircache_lock);
-  s_dircache_n = 0;
-  mutexUnlock(&s_dircache_lock);
+  mutexLock(&s_fs_lock);
+  s_fs_gen++;
+  ent_clear_locked();
+  dl_clear_locked();
+  mutexUnlock(&s_fs_lock);
 }
 
-static int dir_exists_cached(const char *path) {
-  const char *slash = strrchr(path, '/');
-  if (!slash || slash == path) return 1; // no dir / root -> treat as existing
-  size_t len = (size_t)(slash - path);
-  if (len >= 256) return 1;
-  char dir[256];
-  memcpy(dir, path, len);
-  dir[len] = 0;
+void fs_cache_invalidate_path(const char *path) {
+  if (!path || !*path) { fs_cache_invalidate(); return; }
+  const char *p = fs_key(path);
+  if (!path_plain(p)) { fs_cache_invalidate(); return; } // relative, unnormalized or non-ASCII
+  size_t n = strlen(p);
+  while (n > 1 && p[n - 1] == '/') n--;
+  size_t pn = 0; // parent directory: p[0..pn)
+  for (size_t i = 0; i < n; i++) if (p[i] == '/') pn = i;
 
-  mutexLock(&s_dircache_lock);
-  for (int i = 0; i < s_dircache_n; i++)
-    if (!strcmp(s_dircache[i].dir, dir)) { int e = s_dircache[i].exists; mutexUnlock(&s_dircache_lock); return e; }
-  struct stat st;
-  int e = (stat(dir, &st) == 0 && S_ISDIR(st.st_mode));
-  if (s_dircache_n < DIRCACHE_N) {
-    strcpy(s_dircache[s_dircache_n].dir, dir);
-    s_dircache[s_dircache_n].exists = e;
-    s_dircache_n++;
+  mutexLock(&s_fs_lock);
+  s_fs_gen++;
+  // entries at or below the path (rebuild: the table can't have holes)
+  int removed = 0;
+  for (int i = 0; i < FSCACHE_N; i++)
+    if (s_ent[i].path && key_under(fs_key(s_ent[i].path), p, n)) {
+      free(s_ent[i].path); free(s_ent[i].st);
+      s_ent[i].path = NULL; s_ent[i].st = NULL;
+      removed++;
+    }
+  if (removed) {
+    FsEnt *keep = malloc((size_t)(s_ent_n - removed + 1) * sizeof(*keep));
+    if (!keep) {
+      ent_clear_locked();
+    } else {
+      int k = 0;
+      for (int i = 0; i < FSCACHE_N; i++)
+        if (s_ent[i].path) { keep[k++] = s_ent[i]; s_ent[i].path = NULL; s_ent[i].st = NULL; }
+      s_ent_n = 0;
+      for (int i = 0; i < k; i++) ent_insert_locked(keep[i].path, keep[i].st);
+      free(keep);
+    }
   }
-  mutexUnlock(&s_dircache_lock);
-  return e;
+  // listings of the parent directory and of anything at or below the path
+  for (int b = 0; b < DL_BUCKETS; b++) {
+    DirList **pp = &s_dl[b];
+    while (*pp) {
+      DirList *d = *pp;
+      const char *k = fs_key(d->dir);
+      const int parent = pn && strlen(k) == pn && strncasecmp(k, p, pn) == 0;
+      if (parent || key_under(k, p, n)) {
+        *pp = d->next;
+        dl_free(d);
+        s_dl_n--;
+      } else {
+        pp = &d->next;
+      }
+    }
+  }
+  mutexUnlock(&s_fs_lock);
 }
+
+// large stream buffer: the engine issues many small reads/seeks against the
+// game archives and fsdev round trips dominate otherwise.
 
 FILE *fopen_fake(const char *path, const char *mode) {
   if (!path) return NULL;
@@ -692,10 +1022,16 @@ FILE *fopen_fake(const char *path, const char *mode) {
     return (FILE *)&urandom_marker;
   char sb[640];
   path = sandbox_path(path, sb, sizeof(sb));
-  if (strpbrk(mode, "wa+"))
-    fs_cache_invalidate(); // may create a file
+  // only "w"/"a" can create a file. "r+" can't, and it's how Godot's
+  // FileAccess.READ_WRITE appends (the mod loader opens its log that way for
+  // every line): dropping the caches there forced every later resource-pack
+  // probe back to the SD card
+  if (strpbrk(mode, "wa"))
+    fs_cache_invalidate_path(path);
+  else if (strchr(mode, '+'))
+    fs_cache_forget(path); // "r+": its size and time will change
   // read probes into a non-existent directory can't succeed -> skip the SD hit
-  if (strchr(mode, 'r') && !dir_exists_cached(path)) {
+  if (strchr(mode, 'r') && fs_dir_missing(path)) {
     g_fopen_calls++; g_fopen_fail++; io_maybe_log();
     return NULL;
   }

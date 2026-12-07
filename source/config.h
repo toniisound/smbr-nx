@@ -38,7 +38,9 @@ typedef struct {
   int screen_width;   // -1 = auto (1080p docked / 720p handheld)
   int screen_height;
   int boost;          // 0 = adaptive CPU boost (default); 1 = always boosted
+                      // (FastLoad: also pins the GPU to its minimum clock)
   int verbose;        // 1 = run the engine with --verbose (slower; for debugging)
+  int profile;        // 1 = CPU-sample slow frames into [sample] log lines (debugging)
   char data_root[256];
   char save_root[256];
 } Config;

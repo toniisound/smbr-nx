@@ -23,7 +23,9 @@
 #define TOP_N             25
 
 extern so_module game_mod;
-extern char __start__[]; // libnx linker script: offset 0 of this NRO's image
+// _start (crt0, offset 0), not __start__: that one is an absolute linker
+// symbol, never relocated, so it reads as 0 and no address matched
+extern char _start[];
 
 static Thread s_thread;
 static Thread *s_target;
@@ -123,7 +125,7 @@ static void log_top(const char *kind, int use_self, int total) {
     if (best < 0 || !bestv) break;
     used[best] = 1;
     const u64 a = s_buckets[best].addr;
-    const u64 nro = (u64)__start__;
+    const u64 nro = (u64)_start;
     if (a >= base && a < base + game_mod.load_size)
       debugPrintf("[sample] %s %3u%%  godot+0x%llx\n", kind, bestv * 100u / (u32)total, (unsigned long long)(a - base));
     else if (a >= nro && a < nro + (64ull << 20))

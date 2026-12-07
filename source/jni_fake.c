@@ -14,6 +14,7 @@
 #include <stdint.h>
 #include <stdarg.h>
 #include <string.h>
+#include <strings.h>
 #include <unistd.h>
 #include <fcntl.h>
 #include <dirent.h>
@@ -352,15 +353,169 @@ static void gd_dir_close(int id) {
 
 #define MAX_GD_FILES 64
 
+// ---------------------------------------------------------------------------
+// In-memory images of .zip files read through this handler. The mod loader
+// loads mod zips by absolute path, so every res://mods-unpacked/ resource is
+// read out of the zip here: Godot reopens the zip for each resource and minizip
+// seeks before almost every small read. Through stdio each seek threw away the
+// 64 KB buffer and re-read a block from the SD (newlib fseek refills on every
+// jump), which the sampler showed as 65-85% of every scene load with mods.
+// Same cure as the game.pck image in godot_shim.c: one shared, lazily filled
+// copy per file (128 KB blocks, each read from the SD once). An image is
+// checked against the file's size and mtime on every open and is dropped when
+// the file is written, renamed or removed (the mod loader rewrites
+// mod-hooks.zip at every boot).
+// ---------------------------------------------------------------------------
+
+static Mutex gd_file_lock; // GdFile table and MemImage table
+
+#define IMG_BLOCK  (128 * 1024)
+#define IMG_MAX    16
+#define IMG_BUDGET (384ll << 20) // RAM all images may use together
+
 typedef struct {
-  FILE *f;
+  char path[512];
+  int64_t len;
+  time_t mtime;
+  int fd;
+  uint8_t *mem;
+  uint8_t *filled; // one flag per block
+  int refs;        // open GdFiles using it
+  int stale;       // file changed while open: free on last close
+  Mutex lock;      // serializes block reads on fd
+} MemImage;
+
+static MemImage s_imgs[IMG_MAX]; // guarded by gd_file_lock (blocks: img->lock)
+static int64_t s_img_bytes;
+
+static int path_is_zip(const char *p) {
+  size_t l = strlen(p);
+  return l > 4 && strcasecmp(p + l - 4, ".zip") == 0;
+}
+
+static void img_free_locked(MemImage *im) {
+  if (im->fd >= 0) close(im->fd);
+  free(im->mem);
+  free(im->filled);
+  s_img_bytes -= im->len;
+  memset(im, 0, sizeof(*im));
+  im->fd = -1;
+}
+
+// a writer is about to change `path` (caller holds gd_file_lock)
+static void img_forget_locked(const char *path) {
+  for (int i = 0; i < IMG_MAX; i++) {
+    MemImage *im = &s_imgs[i];
+    if (!im->mem || strcmp(im->path, path)) continue;
+    if (im->refs == 0) img_free_locked(im);
+    else im->stale = 1;
+  }
+}
+
+static void img_forget(const char *path) {
+  mutexLock(&gd_file_lock);
+  img_forget_locked(path);
+  mutexUnlock(&gd_file_lock);
+}
+
+// image for a read-only open of `path`, or NULL to use stdio (caller holds
+// gd_file_lock)
+static MemImage *img_acquire_locked(const char *path) {
+  struct stat st;
+  if (stat(path, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0) return NULL;
+  MemImage *slot = NULL;
+  for (int i = 0; i < IMG_MAX; i++) {
+    MemImage *im = &s_imgs[i];
+    if (!im->mem) { if (!slot) slot = im; continue; }
+    if (strcmp(im->path, path)) continue;
+    if (!im->stale && im->len == st.st_size && im->mtime == st.st_mtime) {
+      im->refs++;
+      return im;
+    }
+    if (im->refs > 0) { im->stale = 1; return NULL; } // changed under open readers
+    img_free_locked(im);
+    if (!slot) slot = im;
+  }
+  if (!slot || s_img_bytes + st.st_size > IMG_BUDGET || strlen(path) >= sizeof(slot->path))
+    return NULL;
+  const size_t nblocks = (size_t)((st.st_size + IMG_BLOCK - 1) / IMG_BLOCK);
+  const int fd = open(path, O_RDONLY);
+  uint8_t *mem = fd >= 0 ? malloc((size_t)st.st_size) : NULL;
+  uint8_t *filled = mem ? calloc(nblocks, 1) : NULL;
+  if (!filled) {
+    free(mem);
+    if (fd >= 0) close(fd);
+    return NULL;
+  }
+  memset(slot, 0, sizeof(*slot));
+  memcpy(slot->path, path, strlen(path) + 1);
+  slot->len = st.st_size;
+  slot->mtime = st.st_mtime;
+  slot->fd = fd;
+  slot->mem = mem;
+  slot->filled = filled;
+  slot->refs = 1;
+  s_img_bytes += st.st_size;
+  debugPrintf("[jni] %s -> in-memory image (%lld KB, %u blocks)\n", path,
+              (long long)(st.st_size >> 10), (unsigned)nblocks);
+  return slot;
+}
+
+static void img_release_locked(MemImage *im) {
+  if (--im->refs == 0 && im->stale) img_free_locked(im);
+}
+
+// load block `b` if needed; 0 on success
+static int img_ensure_block(MemImage *im, size_t b) {
+  if (__atomic_load_n(&im->filled[b], __ATOMIC_ACQUIRE)) return 0;
+  mutexLock(&im->lock);
+  int rc = 0;
+  if (!im->filled[b]) {
+    const int64_t off = (int64_t)b * IMG_BLOCK;
+    int64_t want = im->len - off;
+    if (want > IMG_BLOCK) want = IMG_BLOCK;
+    if (lseek(im->fd, (off_t)off, SEEK_SET) != (off_t)off) {
+      rc = -1;
+    } else {
+      int64_t got = 0;
+      while (got < want) {
+        const ssize_t r = read(im->fd, im->mem + off + got, (size_t)(want - got));
+        if (r <= 0) { rc = -1; break; }
+        got += r;
+      }
+    }
+    if (rc == 0) __atomic_store_n(&im->filled[b], 1, __ATOMIC_RELEASE);
+  }
+  mutexUnlock(&im->lock);
+  return rc;
+}
+
+static size_t img_read(MemImage *im, int64_t pos, void *buf, size_t count) {
+  if (pos < 0 || pos >= im->len) return 0;
+  if ((int64_t)count > im->len - pos) count = (size_t)(im->len - pos);
+  size_t done = 0;
+  while (done < count) {
+    const int64_t at = pos + (int64_t)done;
+    const size_t b = (size_t)(at / IMG_BLOCK);
+    if (img_ensure_block(im, b) != 0) break;
+    size_t n = (size_t)((int64_t)(b + 1) * IMG_BLOCK - at);
+    if (n > count - done) n = count - done;
+    memcpy((uint8_t *)buf + done, im->mem + at, n);
+    done += n;
+  }
+  return done;
+}
+
+typedef struct {
+  FILE *f;          // stdio-backed file, or NULL when img is set
+  MemImage *img;    // in-memory image (read-only .zip opens)
+  int64_t pos;      // position for img-backed files
   int64_t size;
   int eof;
   int poolable; // .pck handle: park on close instead of fclose
 } GdFile;
 
 static GdFile gd_files[MAX_GD_FILES];
-static Mutex gd_file_lock;
 
 // FileAccessPack opens the SAME .pck once per resource; each fopen costs a
 // fatfs path walk. Park closed pck handles and hand them back on the next
@@ -392,7 +547,32 @@ static int gd_file_open(const char *path, int mode) {
   }
   char buf[512];
   resolve_gd_path(ACCESS_FILESYSTEM, path, buf, sizeof(buf));
-  if (mode != GD_READ) fs_cache_invalidate(); // may create a file
+  // only the "w" modes can create a file; READ_WRITE ("rb+") can't
+  if (mode == GD_WRITE || mode == GD_WRITE_READ) fs_cache_invalidate_path(buf);
+  else if (mode == GD_READ_WRITE) fs_cache_forget(buf); // its size and time will change
+  if (mode != GD_READ && path_is_zip(buf)) img_forget(buf); // about to change
+
+  if (mode == GD_READ && path_is_zip(buf)) {
+    mutexLock(&gd_file_lock);
+    MemImage *im = img_acquire_locked(buf);
+    if (im) {
+      for (int i = 0; i < MAX_GD_FILES; i++) {
+        GdFile *g = &gd_files[i];
+        if (g->f || g->img) continue;
+        g->img = im;
+        g->pos = 0;
+        g->size = im->len;
+        g->eof = 0;
+        g->poolable = 0;
+        mutexUnlock(&gd_file_lock);
+        return i + 1;
+      }
+      img_release_locked(im); // no free slot
+      mutexUnlock(&gd_file_lock);
+      return -1;
+    }
+    mutexUnlock(&gd_file_lock); // no image (budget, RAM): plain stdio below
+  }
 
   FILE *f = NULL;
   int64_t known_size = -1;
@@ -427,8 +607,9 @@ static int gd_file_open(const char *path, int mode) {
 
   mutexLock(&gd_file_lock);
   for (int i = 0; i < MAX_GD_FILES; i++) {
-    if (!gd_files[i].f) {
+    if (!gd_files[i].f && !gd_files[i].img) {
       gd_files[i].f = f;
+      gd_files[i].pos = 0;
       gd_files[i].eof = 0;
       gd_files[i].poolable = poolable;
       if (known_size >= 0) {
@@ -455,13 +636,19 @@ static int gd_file_open(const char *path, int mode) {
 static GdFile *gd_file_get(int id) {
   if (id < 1 || id > MAX_GD_FILES) return NULL;
   GdFile *g = &gd_files[id - 1];
-  return g->f ? g : NULL;
+  return (g->f || g->img) ? g : NULL;
 }
 
 static void gd_file_close(int id) {
   GdFile *g = gd_file_get(id);
   if (!g) return;
   mutexLock(&gd_file_lock);
+  if (g->img) {
+    img_release_locked(g->img);
+    g->img = NULL;
+    mutexUnlock(&gd_file_lock);
+    return;
+  }
   if (g->poolable) {
     for (int i = 0; i < PCK_POOL_N; i++) {
       if (!pck_pool[i]) {
@@ -525,44 +712,49 @@ static juint call_boolean(void *recv, FakeID *id, va_list va) {
     return (stat(resolve_gd_path(ACCESS_FILESYSTEM, p, buf, sizeof(buf)), &st) == 0 && !S_ISDIR(st.st_mode)) ? 1 : 0;
   }
   if (!strcmp(name, "makeDir")) {
-    fs_cache_invalidate();
     int at = va_arg(va, int);
     const char *p = obj_str(va_arg(va, void *));
     char buf[512];
     resolve_gd_path(at, p, buf, sizeof(buf));
+    fs_cache_invalidate_path(buf);
     if (mkdir(buf, 0777) == 0) return 1;
     struct stat st;
     return (stat(buf, &st) == 0 && S_ISDIR(st.st_mode)) ? 1 : 0; // already exists
   }
   if (!strcmp(name, "rename")) {
-    fs_cache_invalidate();
     int at = va_arg(va, int);
     const char *from = obj_str(va_arg(va, void *));
     const char *to = obj_str(va_arg(va, void *));
     char b1[512], b2[512];
     resolve_gd_path(at, from, b1, sizeof(b1));
     resolve_gd_path(at, to, b2, sizeof(b2));
+    fs_cache_invalidate_path(b1);
+    fs_cache_invalidate_path(b2);
+    img_forget(b1);
+    img_forget(b2);
     return rename(b1, b2) == 0 ? 1 : 0;
   }
   if (!strcmp(name, "remove")) {
-    fs_cache_invalidate();
     int at = va_arg(va, int);
     const char *p = obj_str(va_arg(va, void *));
     char buf[512];
     resolve_gd_path(at, p, buf, sizeof(buf));
+    fs_cache_invalidate_path(buf);
     struct stat st;
     if (stat(buf, &st) != 0) return 0;
+    img_forget(buf);
     return ((S_ISDIR(st.st_mode) ? rmdir(buf) : unlink(buf)) == 0) ? 1 : 0;
   }
   // FileAccessHandler
   if (!strcmp(name, "isFileEof")) {
     GdFile *g = gd_file_get(va_arg(va, int));
-    return g ? (juint)(g->eof || feof(g->f)) : 1;
+    if (!g) return 1;
+    return (juint)(g->img ? g->eof : (g->eof || feof(g->f)));
   }
   if (!strcmp(name, "fileWrite")) {
     GdFile *g = gd_file_get(va_arg(va, int));
     FakeObject *bb = va_arg(va, void *);
-    if (!g || !bb || bb->tag != TAG_OBJECT || bb->kind != K_BYTEBUF) return 0;
+    if (!g || g->img || !bb || bb->tag != TAG_OBJECT || bb->kind != K_BYTEBUF) return 0;
     return fwrite(bb->ptr, 1, (size_t)bb->cap, g->f) == (size_t)bb->cap ? 1 : 0;
   }
   return 0;
@@ -597,14 +789,20 @@ static juint call_int(void *recv, FakeID *id, va_list va) {
     GdFile *g = gd_file_get(va_arg(va, int));
     FakeObject *bb = va_arg(va, void *);
     if (!g || !bb || bb->tag != TAG_OBJECT || bb->kind != K_BYTEBUF) return 0;
-    size_t got = fread(bb->ptr, 1, (size_t)bb->cap, g->f);
+    size_t got;
+    if (g->img) {
+      got = img_read(g->img, g->pos, bb->ptr, (size_t)bb->cap);
+      g->pos += (int64_t)got;
+    } else {
+      got = fread(bb->ptr, 1, (size_t)bb->cap, g->f);
+    }
     if (got < (size_t)bb->cap) g->eof = 1;
     return (juint)got;
   }
   if (!strcmp(name, "fileResize")) {
     GdFile *g = gd_file_get(va_arg(va, int));
     int64_t len = va_arg(va, int64_t);
-    if (!g) return 1; // FAILED
+    if (!g || g->img) return 1; // FAILED (images are read-only)
     fflush(g->f);
     if (ftruncate(fileno(g->f), (off_t)len) != 0) return 1;
     if (g->size > len) g->size = len;
@@ -623,7 +821,8 @@ static juint call_long(void *recv, FakeID *id, va_list va) {
   }
   if (!strcmp(name, "fileGetPosition")) {
     GdFile *g = gd_file_get(va_arg(va, int));
-    return g ? (juint)ftell(g->f) : 0;
+    if (!g) return 0;
+    return g->img ? (juint)g->pos : (juint)ftell(g->f);
   }
   if (!strcmp(name, "fileSize") || !strcmp(name, "fileLastModified") || !strcmp(name, "fileLastAccessed")) {
     const char *p = obj_str(va_arg(va, void *));
@@ -705,19 +904,21 @@ static void call_void(void *recv, FakeID *id, va_list va) {
   if (!strcmp(name, "fileSeek")) {
     GdFile *g = gd_file_get(va_arg(va, int));
     int64_t pos = va_arg(va, int64_t);
-    if (g) { fseek(g->f, (long)pos, SEEK_SET); g->eof = 0; }
+    if (g && g->img) { g->pos = pos < 0 ? 0 : pos; g->eof = 0; }
+    else if (g) { fseek(g->f, (long)pos, SEEK_SET); g->eof = 0; }
     return;
   }
   if (!strcmp(name, "fileSeekFromEnd")) {
     GdFile *g = gd_file_get(va_arg(va, int));
     int64_t pos = va_arg(va, int64_t);
-    if (g) { fseek(g->f, (long)-pos, SEEK_END); g->eof = 0; }
+    if (g && g->img) { g->pos = g->size - pos; if (g->pos < 0) g->pos = 0; g->eof = 0; }
+    else if (g) { fseek(g->f, (long)-pos, SEEK_END); g->eof = 0; }
     return;
   }
   if (!strcmp(name, "fileClose")) { gd_file_close(va_arg(va, int)); return; }
   if (!strcmp(name, "fileFlush")) {
     GdFile *g = gd_file_get(va_arg(va, int));
-    if (g) fflush(g->f);
+    if (g && g->f) fflush(g->f);
     return;
   }
   if (!strcmp(name, "setFileEof")) {

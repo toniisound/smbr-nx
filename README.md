@@ -92,7 +92,7 @@ template out of the export templates, clones upstream, applies
 smoke test. Output goes to `payload/smbr_nx/`; `payload_version.txt` records
 the upstream commit and Godot version used.
 
-The Switch patch is deliberately tiny:
+The Switch patch is kept small:
 
 * the two optional GDExtensions (Discord RPC and the GIF loader) are left out
   of the Switch build, and the scripts that use them check that their
@@ -101,6 +101,18 @@ The Switch patch is deliberately tiny:
   executable is skipped: Godot on Android reports the executable as just
   `apk`, so that "old" folder resolves to `save/mods` itself, and moving each mod onto itself crashed the
   game whenever a mod was installed;
+* scripts ship as pre-compiled tokens for fast loading, so the script first
+  adds the mod loader's hooks to them (`tools/prehook_scripts.gd`), a job its
+  export plugin can't do for tokens; without that, hook-based mods load but do
+  nothing;
+* scene changes do less work on the main thread. The resource-pack cache
+  (`ResourceSetterNew`) is kept per game state (theme, time, world, level,
+  character and so on) instead of being emptied at every scene change, and
+  which pack provides a file, parsed JSON and decoded images are cached for
+  the session. Changing resource packs or their options still clears
+  everything. The next scene loads on a worker thread while the
+  "WORLD 1-1" card shows or the screen fades, and the title screen loads the
+  level "start" will open while it idles;
 * an Android export preset (for the `.pck` only) and ETC2/ASTC texture import
   are added by the script, not by the patch, so upstream changes to
   `project.godot` / `export_presets.cfg` never conflict.

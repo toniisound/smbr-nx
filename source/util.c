@@ -57,8 +57,8 @@ void userAppExit(void) {
 #endif
 
 #if DEBUG_LOG
-// engine chatter (print() output) is buffered and flushed at most every 250 ms;
-// wrapper lines, engine errors and the crash dump still flush immediately
+// engine output (print() and errors) is buffered and flushed at most every
+// 250 ms; wrapper lines, fatal errors and the crash dump flush immediately
 static int s_lazy_line = 0;
 static u64 s_last_flush = 0;
 #endif

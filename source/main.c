@@ -419,6 +419,19 @@ static Thread s_game_thread;
 static volatile int s_game_running = 1;
 static volatile int s_focused = 1;
 static volatile int s_frames_done = 0; // step() iterations completed (watchdog)
+static volatile u64 s_step_t0 = 0;     // tick the running step began; 0 between steps
+
+// CPU boost state, shared: the game thread drops the boost after calm frames,
+// and the main thread arms it as soon as a step runs long, so a multi-second
+// scene load is boosted for nearly all of its duration rather than only after
+// it ends. main() starts boosted for the boot.
+static Mutex s_boost_lock;
+static volatile int s_boosted = 1;
+static void set_boost(int on) {
+  mutexLock(&s_boost_lock);
+  if (s_boosted != on) { cpu_boost(on); s_boosted = on; }
+  mutexUnlock(&s_boost_lock);
+}
 
 // ---------------------------------------------------------------------------
 // lightweight always-on telemetry: boot phase timings + gameplay stalls,
@@ -449,6 +462,7 @@ static void stats_mark(const char *what) {
 static void game_thread_fn(void *arg) {
   (void)arg;
   tls_setup_guard(); // bionic stack canary from tpidr_el0+0x28
+  smbr_set_engine_cores(svcGetCurrentProcessorNumber());
 
   eglMakeCurrent(s_dpy, s_surf, s_surf, s_ctx);
   eglSwapInterval(s_dpy, 1);
@@ -520,9 +534,8 @@ static void game_thread_fn(void *arg) {
   int paused = 0;
   int announced_pad = 0;
   // adaptive CPU boost: shader compilation and level loads are CPU-bound
-  // stalls on mesa/nouveau. Any slow step re-arms the boost; it drops only
-  // after ~10 s of smooth frames. Boot naturally keeps it armed throughout.
-  int boosted = 1; // main() starts boosted for load
+  // stalls on mesa/nouveau. A step running past 100 ms arms the boost (from
+  // the main thread, mid-step); it drops after ~2 s of smooth frames.
   int calm_frames = 0;
 
   while (s_game_running && !jni_quit_requested) {
@@ -548,7 +561,9 @@ static void game_thread_fn(void *arg) {
     prof_snapshot(&ps0);
     const u64 t0 = armGetSystemTick();
     sampler_step_begin();
+    s_step_t0 = t0;
     e_step(fake_env, cls);
+    s_step_t0 = 0;
     if (frames < 8) debugPrintf(">> step %d done\n", frames + 1);
     // keep the boot loading screen up: the engine's first steps (setup2 /
     // renderer init, then the game's autoloads) render nothing worth showing,
@@ -582,16 +597,20 @@ static void game_thread_fn(void *arg) {
       prof_report(what, (unsigned long long)step_ms, &ps0, &ps1);
     }
 
-    if (step_ms > 50) { // stall (shader compile / load): burst the CPU
+    // FastLoad boost raises the CPU but also throttles the GPU to its minimum
+    // (libnx apm.h), so it only pays off during real stalls (shader compiles,
+    // scene loads). It used to re-arm at 50 ms and hold for 600 calm frames:
+    // gameplay that ran a little slow (mods) kept re-arming it and then ran
+    // with a minimum-clock GPU, which kept the frames slow.
+    if (step_ms > 100) { // real stall: burst the CPU (usually armed mid-step already)
       calm_frames = 0;
-      if (!boosted) { cpu_boost(1); boosted = 1; }
-      if (step_ms > 100 && announced_pad && s_stats && frames < 100000) {
+      set_boost(1);
+      if (announced_pad && s_stats && frames < 100000) {
         fprintf(s_stats, "stall %4llu ms  frame %d\n", (unsigned long long)step_ms, frames);
         fflush(s_stats); // we already dropped frames; one tiny write is noise
       }
-    } else if (!config.boost && boosted && ++calm_frames > 600) { // ~10 s smooth -> stock clocks
-      cpu_boost(0);
-      boosted = 0;
+    } else if (!config.boost && s_boosted && ++calm_frames > 120) { // ~2 s without stalls -> stock clocks
+      set_boost(0);
     }
 
     frames++;
@@ -626,8 +645,8 @@ int main(void); // forward-declared: the watchdog uses it as a code anchor
 static void log_code_addr(const char *tag, uint64_t a) {
   // anchor the wrapper's code region on a known function (module base symbols
   // resolve to 0 under hbl); offsets are then relative to main()
-  extern char __start__[]; // libnx linker script: offset 0 of this NRO's image
-  const uint64_t wrap_base = (uint64_t)__start__;
+  extern char _start[]; // crt0, offset 0 (__start__ is absolute: reads as 0)
+  const uint64_t wrap_base = (uint64_t)_start;
   const uint64_t gd_base = (uint64_t)game_mod.load_virtbase;
   const uint64_t cxx_base = (uint64_t)cxx_mod.load_virtbase;
   if (a >= gd_base && a < gd_base + game_mod.load_size)
@@ -857,7 +876,11 @@ int main(void) {
     fatal_error("Could not create the game thread.");
   threadStart(&s_game_thread);
 #if DEBUG_LOG
-  sampler_start(&s_game_thread); // CPU sampling of long steps -> [sample] lines
+  // CPU sampling of long steps -> [sample] lines. Opt-in ("profile 1" in
+  // config.txt): it pauses the game thread every 2 ms during slow frames and
+  // writes ~50 log lines after each one, which slows down already-slow play
+  if (config.profile)
+    sampler_start(&s_game_thread);
 #endif
 
   int last_frames = -1;
@@ -865,6 +888,12 @@ int main(void) {
   while (appletMainLoop() && s_game_running) {
     AppletFocusState fs = appletGetFocusState();
     s_focused = (fs == AppletFocusState_InFocus);
+
+    // a step running long (scene load, shader compile): boost the CPU now,
+    // not when the step finally ends
+    const u64 st0 = s_step_t0;
+    if (st0 && !s_boosted && armTicksToNs(armGetSystemTick() - st0) > 100000000ull)
+      set_boost(1);
 
     // hang watchdog: dump the game thread's stack once every 20 s of stall
     if (s_focused) {

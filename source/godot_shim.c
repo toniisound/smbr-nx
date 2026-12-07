@@ -181,13 +181,13 @@ char *realpath_fake(const char *path, char *resolved) {
 }
 
 int mkstemp_fake(char *tmpl) {
-  fs_cache_invalidate();
   if (!tmpl) { errno = EINVAL; return -1; }
   size_t l = strlen(tmpl);
   if (l < 6) { errno = EINVAL; return -1; }
   static unsigned counter = 0; // unsigned: wraps cleanly, % keeps it at 6 digits
   for (int tries = 0; tries < 100; tries++) {
     snprintf(tmpl + l - 6, 7, "%06u", (counter++) % 1000000u);
+    fs_cache_invalidate_path(tmpl);
     int fd = open(tmpl, O_RDWR | O_CREAT | O_EXCL, 0600);
     if (fd >= 0) return fd;
   }
@@ -197,29 +197,35 @@ int mkstemp_fake(char *tmpl) {
 
 // sandboxed variants of the direct filesystem mutators
 int mkdir_fake(const char *path, int mode) {
-  fs_cache_invalidate();
   char sb[640];
-  return mkdir(sandbox_path(path, sb, sizeof(sb)), (mode_t)mode);
+  const char *p = sandbox_path(path, sb, sizeof(sb));
+  fs_cache_invalidate_path(p);
+  return mkdir(p, (mode_t)mode);
 }
 int unlink_fake(const char *path) {
-  fs_cache_invalidate();
   char sb[640];
-  return unlink(sandbox_path(path, sb, sizeof(sb)));
+  const char *p = sandbox_path(path, sb, sizeof(sb));
+  fs_cache_invalidate_path(p);
+  return unlink(p);
 }
 int rmdir_fake(const char *path) {
-  fs_cache_invalidate();
   char sb[640];
-  return rmdir(sandbox_path(path, sb, sizeof(sb)));
+  const char *p = sandbox_path(path, sb, sizeof(sb));
+  fs_cache_invalidate_path(p);
+  return rmdir(p);
 }
 int rename_fake(const char *from, const char *to) {
-  fs_cache_invalidate();
   char s1[640], s2[640];
-  return rename(sandbox_path(from, s1, sizeof(s1)), sandbox_path(to, s2, sizeof(s2)));
+  const char *a = sandbox_path(from, s1, sizeof(s1)), *b = sandbox_path(to, s2, sizeof(s2));
+  fs_cache_invalidate_path(a);
+  fs_cache_invalidate_path(b);
+  return rename(a, b);
 }
 int remove_fake(const char *path) {
-  fs_cache_invalidate();
   char sb[640];
-  return remove(sandbox_path(path, sb, sizeof(sb)));
+  const char *p = sandbox_path(path, sb, sizeof(sb));
+  fs_cache_invalidate_path(p);
+  return remove(p);
 }
 
 #define BIONIC_AT_FDCWD (-100)
@@ -230,10 +236,11 @@ int openat_fake(int dirfd, const char *path, int flags, ...) {
     va_list ap; va_start(ap, flags); mode = (mode_t)va_arg(ap, int); va_end(ap);
   }
   if (dirfd != BIONIC_AT_FDCWD && path && path[0] != '/') { errno = ENOSYS; return -1; }
+  if ((flags & O_CREAT) && path) fs_cache_invalidate_path(path);
+  else if (path && ((flags & O_ACCMODE) != O_RDONLY || (flags & O_TRUNC))) fs_cache_forget(path);
   return open(path, flags, mode);
 }
 int unlinkat_fake(int dirfd, const char *path, int flags) {
-  fs_cache_invalidate();
   if (dirfd != BIONIC_AT_FDCWD && path && path[0] != '/') { errno = ENOSYS; return -1; }
   if (flags) return rmdir_fake(path);
   return unlink_fake(path);
@@ -286,7 +293,7 @@ int statvfs_fake(const char *path, void *buf) {
 }
 
 int truncate_fake(const char *path, int64_t len) {
-  fs_cache_invalidate();
+  fs_cache_forget(path); // its size changes
   int fd = open(path, O_WRONLY);
   if (fd < 0) return -1;
   int rc = ftruncate(fd, (off_t)len);
@@ -298,7 +305,10 @@ int __android_log_vprint_fake(int prio, const char *tag, const char *fmt, va_lis
 #if DEBUG_LOG
   char buf[0x800];
   vsnprintf(buf, sizeof(buf), fmt, va);
-  if (prio >= 6) // ANDROID_LOG_ERROR / FATAL: write through
+  // only ANDROID_LOG_FATAL writes through. Errors are buffered like print()
+  // output (flushed within 250 ms): a script error repeated every frame used to
+  // cost several SD writes per frame. A crash dump flushes the whole buffer.
+  if (prio >= 7)
     debugPrintf("[%s] %s\n", tag ? tag : "", buf);
   else
     debugPrintfLazy("[%s] %s\n", tag ? tag : "", buf);
@@ -310,7 +320,7 @@ int __android_log_vprint_fake(int prio, const char *tag, const char *fmt, va_lis
 
 int android_log_write_fake(int prio, const char *tag, const char *msg) {
 #if DEBUG_LOG
-  if (prio >= 6)
+  if (prio >= 7) // FATAL writes through; errors are buffered (see above)
     debugPrintf("[%s] %s\n", tag ? tag : "", msg ? msg : "");
   else
     debugPrintfLazy("[%s] %s\n", tag ? tag : "", msg ? msg : "");
