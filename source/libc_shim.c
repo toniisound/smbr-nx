@@ -129,9 +129,7 @@ int stat_fake(const char *path, void *st) {
   path = sandbox_path(path, sb, sizeof(sb));
   char buf[640];
   const char *p = obb_resolve(path, buf, sizeof(buf));
-  if (fs_neg_lookup(p)) { errno = ENOENT; return -1; }
-  int rc = stat(p, &in);
-  if (rc != 0 && errno == ENOENT) fs_neg_add(p);
+  int rc = fs_stat_cached(p, &in);
 #if VERBOSE_IO
   debugPrintf("stat(\"%s\"%s) -> %d\n", path, p != path ? " [obb->main.obb]" : "", rc);
 #endif
@@ -234,7 +232,9 @@ int fflush_fake(FILE *f) {
 }
 int fclose_fake(FILE *f) {
   if (!f || is_fake_file(f) || is_urandom_file(f)) return 0;
-  return fclose(f);
+  const int rc = fclose(f);
+  fs_writer_close((uintptr_t)f);
+  return rc;
 }
 int ferror_fake(FILE *f) {
   if (!f || is_fake_file(f) || is_urandom_file(f)) return 0;
@@ -386,6 +386,8 @@ int open_fake(const char *path, int flags, ...) {
   char buf[640];
   const char *p = ((flags & O_ACCMODE) == O_RDONLY) ? obb_resolve(path, buf, sizeof(buf)) : path;
   int fd = open(p, flags, mode);
+  if (fd >= 0 && ((flags & O_ACCMODE) != O_RDONLY || (flags & (O_CREAT | O_TRUNC))))
+    fs_writer_open(FS_FD_HANDLE(fd), p);
   if (fd >= 0 && (flags & O_ACCMODE) == O_RDONLY && path_is_obb(p))
     obb_track(fd); // enable read-ahead for this OBB descriptor
 #if VERBOSE_IO
@@ -406,6 +408,10 @@ int access_fake(const char *path, int mode) {
   path = sandbox_path(path, sb, sizeof(sb));
   char buf[640];
   const char *p = obb_resolve(path, buf, sizeof(buf));
+  if ((mode & ~R_OK) == 0) { // existence/readability: everything on the SD is readable
+    struct stat st;
+    return fs_stat_cached(p, &st) == 0 ? 0 : -1;
+  }
   if (fs_neg_lookup(p)) { errno = ENOENT; return -1; }
   const int rc = access(p, mode);
   if (rc != 0 && errno == ENOENT) fs_neg_add(p);
@@ -564,7 +570,9 @@ int close_fake(int fd) {
   if (fd == URANDOM_FD) return 0;
   ObbFd *o = obb_find(fd);
   if (o) { mutexLock(&s_obb_table_lock); o->fd = -1; mutexUnlock(&s_obb_table_lock); }
-  return close(fd);
+  const int rc = close(fd);
+  fs_writer_close(FS_FD_HANDLE(fd));
+  return rc;
 }
 
 // readlink("/proc/self/exe" and friends): hand PhysFS a plausible absolute
@@ -606,16 +614,47 @@ static struct { char dir[256]; int exists; } s_dircache[DIRCACHE_N];
 static int s_dircache_n;
 static Mutex s_dircache_lock; // zero-initialized == unlocked (libnx)
 
-// Negative stat cache: paths known NOT to exist. SMB1R's resource-pack system
-// asks "is there an override for this sprite?" thousands of times per scene
-// load (FileAccess.file_exists -> stat), almost always answered "no", and each
-// miss is an SD directory walk. Both this and the directory cache above are
-// dropped wholesale by fs_cache_invalidate(), which every shim that can create,
-// rename or delete files calls first, so a cached "missing" is never stale.
+// Stat caches. SMB1R's resource-pack system asks "is there an override for
+// this sprite?" thousands of times per scene load (FileAccess.file_exists ->
+// stat), and every answer is an SD directory walk:
+//  - negative: paths known NOT to exist (the usual answer);
+//  - positive: the stat of paths that DO exist (the extracted ROM graphics
+//    under resource_packs/BaseAssets are probed hundreds of times each:
+//    Mario/Small.png 480x on the title screen load alone).
+// Both are dropped wholesale by fs_cache_invalidate(), which every shim that
+// creates, renames or deletes files calls AFTER doing so (a lookup racing the
+// change could otherwise re-cache the old state), and when a file that was
+// open for writing is closed. While a file is open for writing its size
+// and mtime change under us, so it is never answered from the positive cache.
+// s_fs_gen counts invalidations: a stat() that raced with one is not cached.
 #define NEGCACHE_N 4096
+#define POSCACHE_N 1024
+#define WRITERS_N 64
 static char *s_neg[NEGCACHE_N];
 static int s_neg_n;
-static Mutex s_neg_lock;
+typedef struct { char *path; struct stat st; } PosEnt;
+static PosEnt s_pos[POSCACHE_N];
+static int s_pos_n;
+typedef struct { uintptr_t h; char *path; } Writer;
+static Writer s_wr[WRITERS_N];
+static int s_wr_n;       // live entries in s_wr
+static int s_wr_lost;    // writers we could not track: positive cache off
+static u32 s_fs_gen;
+
+// Read cache: SMB1R reloads the sprites it extracted from the ROM over and
+// over (Mario/Small.png is read 96x on the title screen load), and every
+// fopen of a real file costs open + size + read + close round trips to the
+// SD. Small files opened read-only are kept in RAM and served as cookie
+// streams; dropped with the stat caches. Each entry is refcounted: one ref
+// while it is in the cache, one per open stream.
+#define RCACHE_N        128
+#define RCACHE_MAX_FILE (256 * 1024)
+#define RCACHE_BUDGET   (8 * 1024 * 1024)
+typedef struct { char *path; u8 *data; size_t size; int refs; } RcEnt;
+static RcEnt *s_rc[RCACHE_N];
+static size_t s_rc_bytes;
+
+static Mutex s_neg_lock; // guards everything above
 
 static u32 neg_hash(const char *p) {
   u32 h = 2166136261u;
@@ -623,23 +662,17 @@ static u32 neg_hash(const char *p) {
   return h;
 }
 
-int fs_neg_lookup(const char *path) {
-  if (!path) return 0;
+static int neg_lookup_locked(const char *path) {
   const u32 h = neg_hash(path) & (NEGCACHE_N - 1);
-  int hit = 0;
-  mutexLock(&s_neg_lock);
   for (int i = 0; i < NEGCACHE_N; i++) {
     const char *e = s_neg[(h + i) & (NEGCACHE_N - 1)];
-    if (!e) break;
-    if (!strcmp(e, path)) { hit = 1; break; }
+    if (!e) return 0;
+    if (!strcmp(e, path)) return 1;
   }
-  mutexUnlock(&s_neg_lock);
-  return hit;
+  return 0;
 }
 
-void fs_neg_add(const char *path) {
-  if (!path) return;
-  mutexLock(&s_neg_lock);
+static void neg_add_locked(const char *path) {
   if (s_neg_n >= NEGCACHE_N * 3 / 4) { // keep probing short: start over
     for (int i = 0; i < NEGCACHE_N; i++) { free(s_neg[i]); s_neg[i] = NULL; }
     s_neg_n = 0;
@@ -647,20 +680,132 @@ void fs_neg_add(const char *path) {
   const u32 h = neg_hash(path) & (NEGCACHE_N - 1);
   for (int i = 0; i < NEGCACHE_N; i++) {
     char **slot = &s_neg[(h + i) & (NEGCACHE_N - 1)];
-    if (!*slot) { *slot = strdup(path); if (*slot) s_neg_n++; break; }
-    if (!strcmp(*slot, path)) break;
+    if (!*slot) { *slot = strdup(path); if (*slot) s_neg_n++; return; }
+    if (!strcmp(*slot, path)) return;
   }
+}
+
+static int is_writer_locked(const char *path) {
+  if (s_wr_lost) return 1;
+  for (int i = 0; s_wr_n && i < WRITERS_N; i++)
+    if (s_wr[i].path && !strcmp(s_wr[i].path, path)) return 1;
+  return 0;
+}
+
+static PosEnt *pos_find_locked(const char *path, int for_insert) {
+  const u32 h = neg_hash(path) & (POSCACHE_N - 1);
+  for (int i = 0; i < POSCACHE_N; i++) {
+    PosEnt *e = &s_pos[(h + i) & (POSCACHE_N - 1)];
+    if (!e->path) return for_insert ? e : NULL;
+    if (!strcmp(e->path, path)) return e;
+  }
+  return NULL;
+}
+
+static void rc_unref_locked(RcEnt *e) {
+  if (--e->refs == 0) { free(e->path); free(e->data); free(e); }
+}
+
+static void rc_clear_locked(void) {
+  for (int i = 0; i < RCACHE_N; i++)
+    if (s_rc[i]) { rc_unref_locked(s_rc[i]); s_rc[i] = NULL; }
+  s_rc_bytes = 0;
+}
+
+static void caches_clear_locked(void) {
+  rc_clear_locked();
+  for (int i = 0; i < NEGCACHE_N; i++) { free(s_neg[i]); s_neg[i] = NULL; }
+  s_neg_n = 0;
+  for (int i = 0; i < POSCACHE_N; i++) { free(s_pos[i].path); s_pos[i].path = NULL; }
+  s_pos_n = 0;
+  s_fs_gen++;
+}
+
+int fs_neg_lookup(const char *path) {
+  if (!path) return 0;
+  mutexLock(&s_neg_lock);
+  const int hit = neg_lookup_locked(path);
+  mutexUnlock(&s_neg_lock);
+  return hit;
+}
+
+void fs_neg_add(const char *path) {
+  if (!path) return;
+  mutexLock(&s_neg_lock);
+  neg_add_locked(path);
   mutexUnlock(&s_neg_lock);
 }
 
-void fs_cache_invalidate(void) {
+int fs_stat_cached(const char *path, struct stat *out) {
   mutexLock(&s_neg_lock);
-  for (int i = 0; i < NEGCACHE_N; i++) { free(s_neg[i]); s_neg[i] = NULL; }
-  s_neg_n = 0;
+  if (neg_lookup_locked(path)) { mutexUnlock(&s_neg_lock); errno = ENOENT; return -1; }
+  const int writer = is_writer_locked(path);
+  if (!writer) {
+    const PosEnt *e = pos_find_locked(path, 0);
+    if (e) { *out = e->st; mutexUnlock(&s_neg_lock); return 0; }
+  }
+  const u32 gen = s_fs_gen;
+  mutexUnlock(&s_neg_lock);
+
+  const int rc = stat(path, out);
+  const int err = errno;
+
+  mutexLock(&s_neg_lock);
+  if (gen == s_fs_gen) { // nothing changed on disk while we looked
+    if (rc != 0 && err == ENOENT) {
+      neg_add_locked(path);
+    } else if (rc == 0 && !writer) {
+      if (s_pos_n >= POSCACHE_N * 3 / 4) {
+        for (int i = 0; i < POSCACHE_N; i++) { free(s_pos[i].path); s_pos[i].path = NULL; }
+        s_pos_n = 0;
+      }
+      PosEnt *e = pos_find_locked(path, 1);
+      if (e && !e->path && (e->path = strdup(path))) { e->st = *out; s_pos_n++; }
+    }
+  }
+  mutexUnlock(&s_neg_lock);
+  errno = err;
+  return rc;
+}
+
+void fs_cache_invalidate(void) {
+  const int err = errno;
+  mutexLock(&s_neg_lock);
+  caches_clear_locked();
   mutexUnlock(&s_neg_lock);
   mutexLock(&s_dircache_lock);
   s_dircache_n = 0;
   mutexUnlock(&s_dircache_lock);
+  errno = err;
+}
+
+void fs_writer_open(uintptr_t handle, const char *path) {
+  if (!handle || !path) return;
+  mutexLock(&s_neg_lock);
+  int i = 0;
+  while (i < WRITERS_N && s_wr[i].path) i++;
+  char *dup = i < WRITERS_N ? strdup(path) : NULL;
+  if (dup) { s_wr[i].h = handle; s_wr[i].path = dup; __atomic_add_fetch(&s_wr_n, 1, __ATOMIC_RELAXED); }
+  else s_wr_lost = 1; // can't track it: stop trusting the positive cache
+  caches_clear_locked();
+  mutexUnlock(&s_neg_lock);
+}
+
+void fs_writer_close(uintptr_t handle) {
+  if (!handle || !__atomic_load_n(&s_wr_n, __ATOMIC_RELAXED)) return;
+  int found = 0;
+  mutexLock(&s_neg_lock);
+  for (int i = 0; i < WRITERS_N; i++) {
+    if (s_wr[i].path && s_wr[i].h == handle) {
+      free(s_wr[i].path);
+      s_wr[i].path = NULL;
+      __atomic_sub_fetch(&s_wr_n, 1, __ATOMIC_RELAXED);
+      found = 1;
+      break;
+    }
+  }
+  mutexUnlock(&s_neg_lock);
+  if (found) fs_cache_invalidate(); // its final size/mtime are on disk now
 }
 
 static int dir_exists_cached(const char *path) {
@@ -686,6 +831,99 @@ static int dir_exists_cached(const char *path) {
   return e;
 }
 
+typedef struct { RcEnt *e; off_t pos; } RcStream;
+
+static ssize_t rc_read(void *c, char *buf, size_t n) {
+  RcStream *s = c;
+  if (s->pos >= (off_t)s->e->size) return 0;
+  const size_t left = s->e->size - (size_t)s->pos;
+  if (n > left) n = left;
+  memcpy(buf, s->e->data + s->pos, n); // data is immutable while we hold a ref
+  s->pos += (off_t)n;
+  return (ssize_t)n;
+}
+static int rc_seek(void *c, off_t *off, int whence) {
+  RcStream *s = c;
+  const off_t base = whence == SEEK_SET ? 0 : whence == SEEK_CUR ? s->pos : (off_t)s->e->size;
+  if (base + *off < 0) { errno = EINVAL; return -1; }
+  s->pos = base + *off;
+  *off = s->pos;
+  return 0;
+}
+static int rc_close(void *c) {
+  RcStream *s = c;
+  mutexLock(&s_neg_lock);
+  rc_unref_locked(s->e);
+  mutexUnlock(&s_neg_lock);
+  free(s);
+  return 0;
+}
+
+// takes over one reference to e
+static FILE *rc_stream(RcEnt *e) {
+  RcStream *s = malloc(sizeof(*s));
+  FILE *f = NULL;
+  if (s) {
+    s->e = e;
+    s->pos = 0;
+    const cookie_io_functions_t io = { .read = rc_read, .write = NULL, .seek = rc_seek, .close = rc_close };
+    f = fopencookie(s, "r", io);
+    if (!f) free(s);
+  }
+  if (!f) { mutexLock(&s_neg_lock); rc_unref_locked(e); mutexUnlock(&s_neg_lock); }
+  return f;
+}
+
+static int rc_slot(const char *path) {
+  return (int)(neg_hash(path) % RCACHE_N);
+}
+
+// a cached copy of path as a read-only stream, or NULL (*gen: the cache
+// generation to quote to rc_fill after reading the real file)
+static FILE *rc_open(const char *path, u32 *gen) {
+  mutexLock(&s_neg_lock);
+  RcEnt *e = s_rc[rc_slot(path)];
+  if (e && !strcmp(e->path, path) && !is_writer_locked(path)) e->refs++;
+  else e = NULL;
+  *gen = s_fs_gen;
+  mutexUnlock(&s_neg_lock);
+  return e ? rc_stream(e) : NULL;
+}
+
+// f was just opened read-only on path: if it is small, read it into the cache
+// and return a cookie stream over the copy (f is closed); otherwise return f
+static FILE *rc_fill(FILE *f, const char *path, u32 gen) {
+  if (fseek(f, 0, SEEK_END) != 0) return f;
+  const long size = ftell(f);
+  rewind(f);
+  if (size < 0 || size > RCACHE_MAX_FILE) return f;
+  RcEnt *e = calloc(1, sizeof(*e));
+  if (e) { e->data = malloc(size ? (size_t)size : 1); e->path = strdup(path); }
+  if (!e || !e->data || !e->path || fread(e->data, 1, (size_t)size, f) != (size_t)size) {
+    if (e) { free(e->data); free(e->path); free(e); }
+    rewind(f);
+    clearerr(f);
+    return f;
+  }
+  e->size = (size_t)size;
+  e->refs = 2; // the cache + the stream we return
+  mutexLock(&s_neg_lock);
+  if (gen != s_fs_gen || is_writer_locked(path)) { // changed while we read: don't keep it
+    e->refs = 1;
+  } else {
+    if (s_rc_bytes + e->size > RCACHE_BUDGET) rc_clear_locked();
+    const int i = rc_slot(path);
+    if (s_rc[i]) { s_rc_bytes -= s_rc[i]->size; rc_unref_locked(s_rc[i]); }
+    s_rc[i] = e;
+    s_rc_bytes += e->size;
+  }
+  mutexUnlock(&s_neg_lock);
+  FILE *c = rc_stream(e);
+  if (!c) { rewind(f); clearerr(f); return f; } // keep serving the real file
+  fclose(f);
+  return c;
+}
+
 FILE *fopen_fake(const char *path, const char *mode) {
   if (!path) return NULL;
   if (is_urandom_path(path))
@@ -699,7 +937,21 @@ FILE *fopen_fake(const char *path, const char *mode) {
     g_fopen_calls++; g_fopen_fail++; io_maybe_log();
     return NULL;
   }
-  FILE *f = fopen(path, mode);
+  const int plain_read = !strcmp(mode, "r") || !strcmp(mode, "rb");
+  // known missing (stat'ed before): skip the SD, still try the fallbacks below
+  const int known_missing = plain_read && fs_neg_lookup(path);
+  u32 gen = 0;
+  if (plain_read && !known_missing) {
+    FILE *c = rc_open(path, &gen);
+    if (c) { g_fopen_calls++; return c; }
+  }
+  FILE *f = NULL;
+  if (known_missing) errno = ENOENT;
+  else f = fopen(path, mode);
+  if (f && plain_read) {
+    FILE *c = rc_fill(f, path, gen);
+    if (c != f) { g_fopen_calls++; return c; } // served from RAM from now on
+  }
   if (!f && strchr(mode, 'r')) {
     f = fopen_region_fallback(path, mode);
     if (!f) {
@@ -708,6 +960,8 @@ FILE *fopen_fake(const char *path, const char *mode) {
         f = fopen(cand, mode);
     }
   }
+  if (f && strpbrk(mode, "wa+"))
+    fs_writer_open((uintptr_t)f, path);
   if (f && strchr(mode, 'r'))
     setvbuf(f, NULL, _IOFBF, 64 * 1024);
   g_fopen_calls++;

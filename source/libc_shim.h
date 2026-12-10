@@ -36,12 +36,19 @@ int pthread_sigmask_fake(int how, const void *set, void *oldset);
 
 int stat_fake(const char *path, void *st);
 
-// filesystem lookup caches (negative stat cache + missing-directory cache);
-// fs_cache_invalidate() must be called before anything that can create,
-// rename or delete files
+// filesystem lookup caches (negative + positive stat cache, missing-directory
+// cache); fs_cache_invalidate() must be called before anything that can
+// create, rename or delete files, and every handle opened for writing must be
+// registered with fs_writer_open() and released with fs_writer_close() after
+// it is closed (its size/mtime are not cached meanwhile)
+struct stat;
 int  fs_neg_lookup(const char *path);
 void fs_neg_add(const char *path);
+int  fs_stat_cached(const char *path, struct stat *out); // stat() through the caches
 void fs_cache_invalidate(void);
+#define FS_FD_HANDLE(fd) ((uintptr_t)(unsigned)(fd) | (1ull << 63)) // fds vs FILE*s
+void fs_writer_open(uintptr_t handle, const char *path);
+void fs_writer_close(uintptr_t handle);
 
 // locale (ignore the locale arg, use the C versions)
 void *newlocale_fake(int mask, const char *locale, void *base);

@@ -420,6 +420,7 @@ static int gd_file_open(const char *path, int mode) {
 #endif
     if (!f) return -1;
     setvbuf(f, NULL, _IOFBF, 64 * 1024);
+    if (mode != GD_READ) fs_writer_open((uintptr_t)f, buf);
   }
 
   mutexLock(&gd_file_lock);
@@ -445,6 +446,7 @@ static int gd_file_open(const char *path, int mode) {
   }
   mutexUnlock(&gd_file_lock);
   fclose(f);
+  fs_writer_close((uintptr_t)f);
   return -1;
 }
 
@@ -467,9 +469,11 @@ static void gd_file_close(int id) {
       }
     }
   }
-  if (g->f) fclose(g->f);
+  FILE *closed = g->f;
+  if (closed) fclose(closed);
   g->f = NULL;
   mutexUnlock(&gd_file_lock);
+  if (closed) fs_writer_close((uintptr_t)closed);
 }
 
 // ---------------------------------------------------------------------------
@@ -505,7 +509,7 @@ static juint call_boolean(void *recv, FakeID *id, va_list va) {
     const char *p = obj_str(va_arg(va, void *));
     char buf[512];
     struct stat st;
-    int ok = (stat(resolve_gd_path(at, p, buf, sizeof(buf)), &st) == 0 && S_ISDIR(st.st_mode));
+    int ok = (fs_stat_cached(resolve_gd_path(at, p, buf, sizeof(buf)), &st) == 0 && S_ISDIR(st.st_mode));
     debugPrintf("[jni] dirExists(%d, \"%s\") -> \"%s\" = %d\n", at, p, buf, ok);
     return ok ? 1 : 0;
   }
@@ -515,40 +519,43 @@ static juint call_boolean(void *recv, FakeID *id, va_list va) {
     if (id->sig[1] == 'I') { // DirectoryAccessHandler variant: (ILjava/lang/String;)Z
       int at = va_arg(va, int);
       const char *p = obj_str(va_arg(va, void *));
-      return (stat(resolve_gd_path(at, p, buf, sizeof(buf)), &st) == 0 && !S_ISDIR(st.st_mode)) ? 1 : 0;
+      return (fs_stat_cached(resolve_gd_path(at, p, buf, sizeof(buf)), &st) == 0 && !S_ISDIR(st.st_mode)) ? 1 : 0;
     }
     const char *p = obj_str(va_arg(va, void *)); // FileAccessHandler: (Ljava/lang/String;)Z
-    return (stat(resolve_gd_path(ACCESS_FILESYSTEM, p, buf, sizeof(buf)), &st) == 0 && !S_ISDIR(st.st_mode)) ? 1 : 0;
+    return (fs_stat_cached(resolve_gd_path(ACCESS_FILESYSTEM, p, buf, sizeof(buf)), &st) == 0 && !S_ISDIR(st.st_mode)) ? 1 : 0;
   }
   if (!strcmp(name, "makeDir")) {
-    fs_cache_invalidate();
     int at = va_arg(va, int);
     const char *p = obj_str(va_arg(va, void *));
     char buf[512];
     resolve_gd_path(at, p, buf, sizeof(buf));
-    if (mkdir(buf, 0777) == 0) return 1;
+    const int made = mkdir(buf, 0777) == 0;
+    fs_cache_invalidate();
+    if (made) return 1;
     struct stat st;
     return (stat(buf, &st) == 0 && S_ISDIR(st.st_mode)) ? 1 : 0; // already exists
   }
   if (!strcmp(name, "rename")) {
-    fs_cache_invalidate();
     int at = va_arg(va, int);
     const char *from = obj_str(va_arg(va, void *));
     const char *to = obj_str(va_arg(va, void *));
     char b1[512], b2[512];
     resolve_gd_path(at, from, b1, sizeof(b1));
     resolve_gd_path(at, to, b2, sizeof(b2));
-    return rename(b1, b2) == 0 ? 1 : 0;
+    const int ok = rename(b1, b2) == 0;
+    fs_cache_invalidate();
+    return ok ? 1 : 0;
   }
   if (!strcmp(name, "remove")) {
-    fs_cache_invalidate();
     int at = va_arg(va, int);
     const char *p = obj_str(va_arg(va, void *));
     char buf[512];
     resolve_gd_path(at, p, buf, sizeof(buf));
     struct stat st;
     if (stat(buf, &st) != 0) return 0;
-    return ((S_ISDIR(st.st_mode) ? rmdir(buf) : unlink(buf)) == 0) ? 1 : 0;
+    const int ok = (S_ISDIR(st.st_mode) ? rmdir(buf) : unlink(buf)) == 0;
+    fs_cache_invalidate();
+    return ok ? 1 : 0;
   }
   // FileAccessHandler
   if (!strcmp(name, "isFileEof")) {

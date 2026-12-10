@@ -180,7 +180,6 @@ char *realpath_fake(const char *path, char *resolved) {
 }
 
 int mkstemp_fake(char *tmpl) {
-  fs_cache_invalidate();
   if (!tmpl) { errno = EINVAL; return -1; }
   size_t l = strlen(tmpl);
   if (l < 6) { errno = EINVAL; return -1; }
@@ -188,7 +187,7 @@ int mkstemp_fake(char *tmpl) {
   for (int tries = 0; tries < 100; tries++) {
     snprintf(tmpl + l - 6, 7, "%06d", (counter++) % 1000000);
     int fd = open(tmpl, O_RDWR | O_CREAT | O_EXCL, 0600);
-    if (fd >= 0) return fd;
+    if (fd >= 0) { fs_writer_open(FS_FD_HANDLE(fd), tmpl); return fd; }
   }
   errno = EEXIST;
   return -1;
@@ -196,29 +195,34 @@ int mkstemp_fake(char *tmpl) {
 
 // sandboxed variants of the direct filesystem mutators
 int mkdir_fake(const char *path, int mode) {
-  fs_cache_invalidate();
   char sb[640];
-  return mkdir(sandbox_path(path, sb, sizeof(sb)), (mode_t)mode);
+  const int rc = mkdir(sandbox_path(path, sb, sizeof(sb)), (mode_t)mode);
+  fs_cache_invalidate();
+  return rc;
 }
 int unlink_fake(const char *path) {
-  fs_cache_invalidate();
   char sb[640];
-  return unlink(sandbox_path(path, sb, sizeof(sb)));
+  const int rc = unlink(sandbox_path(path, sb, sizeof(sb)));
+  fs_cache_invalidate();
+  return rc;
 }
 int rmdir_fake(const char *path) {
-  fs_cache_invalidate();
   char sb[640];
-  return rmdir(sandbox_path(path, sb, sizeof(sb)));
+  const int rc = rmdir(sandbox_path(path, sb, sizeof(sb)));
+  fs_cache_invalidate();
+  return rc;
 }
 int rename_fake(const char *from, const char *to) {
-  fs_cache_invalidate();
   char s1[640], s2[640];
-  return rename(sandbox_path(from, s1, sizeof(s1)), sandbox_path(to, s2, sizeof(s2)));
+  const int rc = rename(sandbox_path(from, s1, sizeof(s1)), sandbox_path(to, s2, sizeof(s2)));
+  fs_cache_invalidate();
+  return rc;
 }
 int remove_fake(const char *path) {
-  fs_cache_invalidate();
   char sb[640];
-  return remove(sandbox_path(path, sb, sizeof(sb)));
+  const int rc = remove(sandbox_path(path, sb, sizeof(sb)));
+  fs_cache_invalidate();
+  return rc;
 }
 
 #define BIONIC_AT_FDCWD (-100)
@@ -229,10 +233,13 @@ int openat_fake(int dirfd, const char *path, int flags, ...) {
     va_list ap; va_start(ap, flags); mode = (mode_t)va_arg(ap, int); va_end(ap);
   }
   if (dirfd != BIONIC_AT_FDCWD && path && path[0] != '/') { errno = ENOSYS; return -1; }
-  return open(path, flags, mode);
+  const int writes = (flags & O_ACCMODE) != O_RDONLY || (flags & (O_CREAT | O_TRUNC));
+  if (writes) fs_cache_invalidate(); // may create/modify a file
+  const int fd = open(path, flags, mode);
+  if (fd >= 0 && writes) fs_writer_open(FS_FD_HANDLE(fd), path);
+  return fd;
 }
 int unlinkat_fake(int dirfd, const char *path, int flags) {
-  fs_cache_invalidate();
   if (dirfd != BIONIC_AT_FDCWD && path && path[0] != '/') { errno = ENOSYS; return -1; }
   if (flags) return rmdir_fake(path);
   return unlink_fake(path);
@@ -285,11 +292,11 @@ int statvfs_fake(const char *path, void *buf) {
 }
 
 int truncate_fake(const char *path, int64_t len) {
-  fs_cache_invalidate();
   int fd = open(path, O_WRONLY);
   if (fd < 0) return -1;
   int rc = ftruncate(fd, (off_t)len);
   close(fd);
+  fs_cache_invalidate();
   return rc;
 }
 
