@@ -13,7 +13,7 @@ include $(DEVKITPRO)/libnx/switch_rules
 TARGET		:=	smbr
 APP_TITLE	:=	Super Mario Bros. Remastered
 APP_AUTHOR	:=	Toniisound
-APP_VERSION	:=	1.1.0
+APP_VERSION	:=	1.1.1
 BUILD		:=	build
 SOURCES		:=	source
 DATA		:=	data
