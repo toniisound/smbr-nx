@@ -622,10 +622,8 @@ static void game_thread_fn(void *arg) {
 int main(void); // forward-declared: the watchdog uses it as a code anchor
 
 static void log_code_addr(const char *tag, uint64_t a) {
-  // anchor the wrapper's code region on a known function (module base symbols
-  // resolve to 0 under hbl); offsets are then relative to main()
-  extern char __start__[]; // libnx linker script: offset 0 of this NRO's image
-  const uint64_t wrap_base = (uint64_t)__start__;
+  // wrapper addresses are logged as offsets into smbr.elf (addr2line -e smbr.elf)
+  const uint64_t wrap_base = nro_image_base();
   const uint64_t gd_base = (uint64_t)game_mod.load_virtbase;
   const uint64_t cxx_base = (uint64_t)cxx_mod.load_virtbase;
   if (a >= gd_base && a < gd_base + game_mod.load_size)

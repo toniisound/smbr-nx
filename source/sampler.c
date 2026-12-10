@@ -4,8 +4,9 @@
  * more than SAMPLE_AFTER_MS, a sampler thread (on another core) pauses it
  * every ~2 ms, reads PC plus the frame-pointer call chain, and resumes it.
  * When the step ends, the hottest addresses are logged as module offsets
- * (godot+0x...), both "self" (where the CPU was) and "inclusive" (any frame
- * of the call chain), so they can be mapped to engine functions offline.
+ * (godot+0x..., cxx+0x... for libc++_shared.so, smbr+0x... for this NRO),
+ * both "self" (where the CPU was) and "inclusive" (any frame of the call
+ * chain), so they can be mapped to functions offline with addr2line.
  *
  * MIT license; see LICENSE. */
 
@@ -22,8 +23,7 @@
 #define MAX_DEPTH         12
 #define TOP_N             25
 
-extern so_module game_mod;
-extern char __start__[]; // libnx linker script: offset 0 of this NRO's image
+extern so_module game_mod, cxx_mod;
 
 static Thread s_thread;
 static Thread *s_target;
@@ -77,6 +77,9 @@ static void sampler_fn(void *arg) {
 void sampler_start(Thread *game_thread) {
   s_target = game_thread;
   s_running = 1;
+  // module bases, to map addresses that fall outside every known module
+  debugPrintf("[sample] bases: smbr %p, cxx %p (+0x%x), godot %p (+0x%x)\n", (void *)nro_image_base(),
+              cxx_mod.load_virtbase, (unsigned)cxx_mod.load_size, game_mod.load_virtbase, (unsigned)game_mod.load_size);
   // own core (2) so sampling doesn't steal time from the sampled thread
   if (R_SUCCEEDED(threadCreate(&s_thread, sampler_fn, NULL, NULL, 64 * 1024, 0x2B, 2)))
     threadStart(&s_thread);
@@ -123,9 +126,12 @@ static void log_top(const char *kind, int use_self, int total) {
     if (best < 0 || !bestv) break;
     used[best] = 1;
     const u64 a = s_buckets[best].addr;
-    const u64 nro = (u64)__start__;
+    const u64 nro = nro_image_base();
     if (a >= base && a < base + game_mod.load_size)
       debugPrintf("[sample] %s %3u%%  godot+0x%llx\n", kind, bestv * 100u / (u32)total, (unsigned long long)(a - base));
+    else if (a >= (u64)cxx_mod.load_virtbase && a < (u64)cxx_mod.load_virtbase + cxx_mod.load_size)
+      debugPrintf("[sample] %s %3u%%  cxx+0x%llx\n", kind, bestv * 100u / (u32)total,
+                  (unsigned long long)(a - (u64)cxx_mod.load_virtbase));
     else if (a >= nro && a < nro + (64ull << 20))
       debugPrintf("[sample] %s %3u%%  smbr+0x%llx\n", kind, bestv * 100u / (u32)total, (unsigned long long)(a - nro));
     else

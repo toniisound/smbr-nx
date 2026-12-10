@@ -44,6 +44,15 @@ static inline void armSetTlsRw(void *addr) {
   __asm__  ("msr s3_3_c13_c0_2, %0" : : "r"(addr));
 }
 
+// runtime address of offset 0 of this NRO's image (addr2line offsets on
+// smbr.elf). _start sits there; adrp/add resolve it PC-relatively, unlike the
+// linker-script symbol __start__, which is absolute and reads back as 0.
+static inline uint64_t nro_image_base(void) {
+  uint64_t a;
+  __asm__("adrp %0, _start\n\tadd %0, %0, :lo12:_start" : "=r"(a));
+  return a;
+}
+
 static inline uint64_t umin(uint64_t a, uint64_t b) {
   return (a < b) ? a : b;
 }
